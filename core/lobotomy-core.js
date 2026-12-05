@@ -1,0 +1,783 @@
+'use strict';
+
+/*
+ * Claude Lobotomy core: everything that reads and writes ~/.claude/projects.
+ *
+ * Node built-ins only. Three things run it:
+ *   - server.js (the browser version) wraps it in an HTTP server,
+ *   - the desktop app (electron/main.js) calls it in-process for this computer,
+ *   - on a remote machine reached through T3 Connect, the desktop app sends
+ *     this file over a T3 terminal and runs it with serveStdio().
+ *
+ * dispatch({method, path, query, headers, body}) -> {status, headers, body}
+ *   path    '/api/...'
+ *   query   URLSearchParams
+ *   headers lower-cased header names
+ *   body    Buffer
+ */
+
+const fs = require('fs');
+const fsp = fs.promises;
+const path = require('path');
+const os = require('os');
+
+const VERSION = 3;
+const PROJECTS_ROOT = process.env.LOBOTOMY_PROJECTS_ROOT || path.join(os.homedir(), '.claude', 'projects');
+// V8 caps a single string at ~512 MB, so a bigger body couldn't be decoded anyway.
+const MAX_BODY = 500 * 1024 * 1024;
+const SNIFF_BYTES = 8192;
+
+function json(status, obj) {
+  return { status, headers: { 'Content-Type': 'application/json; charset=utf-8' }, body: Buffer.from(JSON.stringify(obj)) };
+}
+function fail(status, message) { return json(status, { error: message }); }
+
+// Reject path traversal; ensure the resolved path stays inside `root`.
+function safeJoin(root, ...parts) {
+  for (const p of parts) {
+    if (typeof p !== 'string' || !p || p.includes('\0') ||
+        p.includes('/') || p.includes('\\') || p === '..' || p === '.') {
+      return null;
+    }
+  }
+  const resolved = path.resolve(root, ...parts);
+  const base = path.resolve(root);
+  if (resolved !== base && !resolved.startsWith(base + path.sep)) return null;
+  return resolved;
+}
+
+// A folder name like "C--Users-kewld-Downloads" -> best-effort readable path.
+function prettifyProject(name) {
+  // Claude encodes path separators as '-'. It's lossy, but "-- " tends to be a
+  // drive root ("C:\") and single '-' a separator. Give a readable guess.
+  let s = name.replace(/^([A-Za-z])--/, '$1:/');
+  s = s.replace(/-/g, '/');
+  return s;
+}
+
+function extractText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    const parts = [];
+    for (const b of content) {
+      if (!b || typeof b !== 'object') continue;
+      if (b.type === 'text' && b.text) parts.push(b.text);
+      else if (b.type === 'tool_use') parts.push(`🔧 ${b.name || 'tool'}`);
+      else if (b.type === 'tool_result') {
+        const c = b.content;
+        parts.push('↩︎ ' + (typeof c === 'string' ? c : extractText(c)));
+      } else if (b.type === 'thinking') parts.push('💭 ' + (b.thinking || ''));
+      else if (b.type === 'redacted_thinking') parts.push('💭 (redacted)');
+      else if (b.type === 'image') parts.push('🖼 image');
+      else if (b.type === 'document') parts.push('📄 document');
+      else if (b.type === 'tool_reference') parts.push(`🔗 ${b.tool_name || b.name || 'tool'}`);
+      else if (b.type === 'tool_addition') parts.push('➕ tool');
+      else if (b.type) parts.push(`[${b.type}]`);
+    }
+    return parts.join(' ');
+  }
+  return '';
+}
+
+// Session metadata for the sidebar. Streams the file so a 500 MB session
+// doesn't have to fit in memory, only JSON-parses the lines it needs, and
+// caches by (path, size, mtime) so re-opening a project is instant.
+const summaryCache = new Map();
+const TITLE_RE = /^\{"type":"(custom-title|ai-title|agent-name)"/;
+
+function considerLine(line, m) {
+  m.events++;
+  const needHead = !m.firstPrompt || !m.model || !m.firstTimestamp;
+  const titleLine = TITLE_RE.test(line);
+  if (!needHead && !titleLine) {
+    // Only the last timestamp is still wanted; grab it cheaply.
+    const ts = /"timestamp":"([^"]+)"/.exec(line);
+    if (ts) m.lastTimestamp = ts[1];
+    return;
+  }
+  let o;
+  try { o = JSON.parse(line); } catch { return; }
+  if (o.timestamp) {
+    if (!m.firstTimestamp) m.firstTimestamp = o.timestamp;
+    m.lastTimestamp = o.timestamp;
+  }
+  if (o.type === 'custom-title' && o.customTitle) m.customTitle = o.customTitle;
+  if (o.type === 'ai-title' && o.aiTitle) m.aiTitle = o.aiTitle;
+  if (o.type === 'agent-name' && o.agentName) m.agentName = o.agentName;
+  if (!m.firstPrompt && o.type === 'user' && o.message && !o.isMeta) {
+    const txt = extractText(o.message.content).trim();
+    if (txt && !txt.startsWith('<')) m.firstPrompt = txt.slice(0, 200);
+  }
+  if (!m.model && o.type === 'assistant' && o.message &&
+      o.message.model && o.message.model !== '<synthetic>') {
+    m.model = o.message.model;
+  }
+}
+
+function summarizeSessionFile(file, st) {
+  const key = `${file}\0${st.size}\0${st.mtimeMs}`;
+  if (summaryCache.has(key)) return Promise.resolve(summaryCache.get(key));
+  return new Promise((resolve) => {
+    const m = { events: 0, firstPrompt: null, model: null, firstTimestamp: null,
+      lastTimestamp: null, customTitle: null, aiTitle: null, agentName: null };
+    let tail = '';
+    const stream = fs.createReadStream(file, { encoding: 'utf8', highWaterMark: 1 << 20 });
+    stream.on('data', (chunk) => {
+      const parts = (tail + chunk).split('\n');
+      tail = parts.pop();
+      for (const p of parts) if (p.trim()) considerLine(p, m);
+    });
+    const done = () => {
+      if (tail.trim()) considerLine(tail, m);
+      m.title = m.customTitle || m.aiTitle || m.agentName || null;
+      for (const k of summaryCache.keys()) if (k.startsWith(file + '\0')) summaryCache.delete(k);
+      summaryCache.set(key, m);
+      resolve(m);
+    };
+    stream.on('end', done);
+    stream.on('error', done);
+  });
+}
+
+// Recursively list every file under `dir`, as paths relative to it.
+async function walk(dir, rel = [], out = []) {
+  let entries;
+  try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { return out; }
+  for (const e of entries) {
+    const full = path.join(dir, e.name);
+    const r = [...rel, e.name];
+    if (e.isDirectory()) await walk(full, r, out);
+    else if (e.isFile()) {
+      try {
+        const st = await fsp.stat(full);
+        out.push({ path: r, size: st.size, mtime: st.mtimeMs });
+      } catch { /* vanished */ }
+    }
+  }
+  return out;
+}
+
+// Text if the first chunk has no NUL byte and decodes as UTF-8 cleanly.
+function looksLikeText(buf) {
+  const head = buf.subarray(0, SNIFF_BYTES);
+  if (head.includes(0)) return false;
+  // Cut a possibly-split multibyte char off the end before checking.
+  const s = head.toString('utf8');
+  return !s.slice(0, -4).includes('�');
+}
+
+// Write atomically (temp file + rename) and keep the original file's mode, so
+// a 0600 session file doesn't come back 0644.
+async function atomicWrite(file, data, mode) {
+  const tmp = file + '.tmp-' + process.pid + '-' + Date.now();
+  await fsp.writeFile(tmp, data, { mode: mode & 0o777 });
+  try { await fsp.chmod(tmp, mode & 0o777); } catch { /* Windows */ }
+  await fsp.rename(tmp, file);
+}
+
+// Resolve /<project>/<...rest> to a file path, or null if it escapes.
+function projectFile(projectName, rest) {
+  if (!rest.length) return null;
+  return safeJoin(PROJECTS_ROOT, projectName, ...rest);
+}
+
+// --- API handlers ---------------------------------------------------------
+
+async function listProjects() {
+  let entries;
+  try {
+    entries = await fsp.readdir(PROJECTS_ROOT, { withFileTypes: true });
+  } catch {
+    return json(200, { root: PROJECTS_ROOT, projects: [] });
+  }
+  const projects = [];
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    const dir = path.join(PROJECTS_ROOT, e.name);
+    let sessions = 0, memory = 0, otherEntries = 0;
+    let lastModified = 0;
+    try {
+      const files = await fsp.readdir(dir, { withFileTypes: true });
+      for (const f of files) {
+        if (f.isFile() && f.name.endsWith('.jsonl')) sessions++;
+        else if (f.isDirectory() && f.name === 'memory') {
+          try { memory = (await fsp.readdir(path.join(dir, 'memory'))).length; } catch { /* ignore */ }
+        } else otherEntries++;
+        try {
+          const st = await fsp.stat(path.join(dir, f.name));
+          if (st.mtimeMs > lastModified) lastModified = st.mtimeMs;
+        } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+    // Show every project folder with anything in it (memory-only ones too).
+    if (sessions + memory + otherEntries === 0) continue;
+    projects.push({
+      name: e.name,
+      displayPath: prettifyProject(e.name),
+      sessions,
+      memory,
+      lastModified,
+    });
+  }
+  projects.sort((a, b) => b.lastModified - a.lastModified);
+  return json(200, { root: PROJECTS_ROOT, projects });
+}
+
+async function listSessions(projectName) {
+  const dir = safeJoin(PROJECTS_ROOT, projectName);
+  if (!dir) return fail(400, 'Invalid project name');
+  let files;
+  try {
+    files = await fsp.readdir(dir);
+  } catch {
+    return fail(404, 'Project not found');
+  }
+  const sessions = [];
+  for (const f of files) {
+    if (!f.endsWith('.jsonl')) continue;
+    const full = path.join(dir, f);
+    let st;
+    try {
+      st = await fsp.stat(full);
+      if (!st.isFile()) continue;
+    } catch { continue; }
+    const meta = await summarizeSessionFile(full, st);
+    const id = f.replace(/\.jsonl$/, '');
+    // The sibling <id>/ folder holds subagents, tool-results, workflows, titles.
+    let extras = 0;
+    try { extras = (await walk(path.join(dir, id))).length; } catch { /* none */ }
+    sessions.push({ id, file: f, size: st.size, mtime: st.mtimeMs, extras, ...meta });
+  }
+  sessions.sort((a, b) => b.mtime - a.mtime);
+  return json(200, { project: projectName, displayPath: prettifyProject(projectName), sessions });
+}
+
+// Every file in a project folder (recursive), or under one session's folder.
+async function listFiles(projectName, prefix) {
+  const dir = safeJoin(PROJECTS_ROOT, projectName, ...prefix);
+  if (!dir) return fail(400, 'Invalid path');
+  try { await fsp.stat(dir); } catch { return fail(404, 'Not found'); }
+  const files = (await walk(dir)).map((f) => ({ ...f, path: [...prefix, ...f.path].join('/') }));
+  files.sort((a, b) => a.path.localeCompare(b.path));
+  return json(200, { project: projectName, files });
+}
+
+// Sessions above this size open in windows of WINDOW_LINES events; the
+// browser can't hold a few hundred MB of DOM, and V8 strings top out at 512 MB.
+const WINDOW_THRESHOLD = 24 * 1024 * 1024;
+const WINDOW_LINES = 1500;
+
+// Stream `file` line by line, calling onLine(line, index). Resolves with
+// { lines, endsWithNewline }.
+function forEachLine(file, onLine) {
+  return new Promise((resolve, reject) => {
+    let tail = '', index = 0, lastChar = '';
+    const stream = fs.createReadStream(file, { encoding: 'utf8', highWaterMark: 1 << 20 });
+    stream.on('data', (chunk) => {
+      if (chunk.length) lastChar = chunk[chunk.length - 1];
+      const parts = (tail + chunk).split('\n');
+      tail = parts.pop();
+      for (const p of parts) onLine(p, index++);
+    });
+    stream.on('end', () => {
+      if (tail !== '') onLine(tail, index++);
+      resolve({ lines: index, endsWithNewline: lastChar === '\n' });
+    });
+    stream.on('error', reject);
+  });
+}
+
+async function getJsonl(projectName, rel, query) {
+  const file = projectFile(projectName, rel);
+  if (!file || !file.endsWith('.jsonl')) return fail(400, 'Invalid path');
+  const sessionId = rel.join('/').replace(/\.jsonl$/, '');
+  let st;
+  try { st = await fsp.stat(file); } catch { return fail(404, 'Session not found'); }
+  const windowed = st.size > WINDOW_THRESHOLD || query.has('start');
+  const start = Math.max(0, Number(query.get('start')) || 0);
+  const limit = windowed ? Math.max(1, Math.min(20000, Number(query.get('limit')) || WINDOW_LINES)) : Infinity;
+  const end = start + limit;
+  const events = [];
+  const { lines, endsWithNewline } = await forEachLine(file, (raw, index) => {
+    if (index < start || index >= end) return;
+    let parsed = null, parseError = null;
+    try { parsed = JSON.parse(raw); } catch (e) { parseError = e.message; }
+    events.push(parseError ? { index, raw, parsed, parseError } : { index, parsed });
+  });
+  return json(200, {
+    t3: rel.length === 1 ? t3Status(sessionId) : { available: false },
+    project: projectName,
+    id: sessionId,
+    size: st.size,
+    mtime: st.mtimeMs,
+    endsWithNewline,
+    total: lines,
+    windowed,
+    start: windowed ? Math.min(start, lines) : 0,
+    end: windowed ? Math.min(end, lines) : lines,
+    events,
+  });
+}
+
+// Replace lines [start, end) of `file` with `newLines`, streaming the rest
+// through to a temp file so the whole session never sits in memory.
+function spliceFile(file, start, end, newLines, mode) {
+  return new Promise((resolve, reject) => {
+    const tmp = file + '.tmp-' + process.pid + '-' + Date.now();
+    const out = fs.createWriteStream(tmp, { mode: mode & 0o777 });
+    let inserted = false;
+    const insert = () => {
+      if (inserted) return;
+      inserted = true;
+      for (const l of newLines) out.write(l + '\n');
+    };
+    forEachLine(file, (line, i) => {
+      if (i === start) insert();
+      if (i >= start && i < end) return;
+      out.write(line + '\n');
+    }).then(() => {
+      insert(); // window was at (or past) the end of the file
+      out.end(async () => {
+        try {
+          try { await fsp.chmod(tmp, mode & 0o777); } catch { /* Windows */ }
+          await fsp.rename(tmp, file);
+          resolve();
+        } catch (e) { reject(e); }
+      });
+    }, (e) => { out.destroy(); fsp.unlink(tmp).catch(() => {}); reject(e); });
+  });
+}
+
+// Optimistic concurrency shared by every write. Returns an error tuple or null.
+function checkMtime(current, expectedMtime, force) {
+  if (expectedMtime == null || Number.isNaN(expectedMtime)) {
+    if (force !== true) return [428, 'Provide expectedMtime (from GET) or force:true to overwrite.'];
+  } else if (Math.abs(current.mtimeMs - expectedMtime) > 1) {
+    return [409, 'File changed on disk since it was loaded. Reload to merge.'];
+  }
+  return null;
+}
+
+function validateJsonl(text) {
+  const ls = text.split('\n');
+  for (let i = 0; i < ls.length; i++) {
+    const t = ls[i].trim();
+    if (!t) continue;
+    try { JSON.parse(t); }
+    catch (e) { return `Line ${i + 1} is invalid JSON: ${e.message}`; }
+  }
+  return null;
+}
+
+async function saveJsonl(projectName, rel, req) {
+  const file = projectFile(projectName, rel);
+  if (!file || !file.endsWith('.jsonl')) return fail(400, 'Invalid path');
+
+  let payload;
+  try {
+    payload = JSON.parse(req.body.toString('utf8'));
+  } catch (e) {
+    return fail(400, 'Bad request body: ' + e.message);
+  }
+
+  // Accept either { events: [obj, ...] } or { raw: "full text" }.
+  let outText;
+  if (Array.isArray(payload.events)) {
+    const lines = [];
+    for (let i = 0; i < payload.events.length; i++) {
+      const ev = payload.events[i];
+      if (ev === null || typeof ev !== 'object' || Array.isArray(ev)) {
+        return fail(422, `Event ${i} is not a JSON object`);
+      }
+      lines.push(JSON.stringify(ev));
+    }
+    outText = lines.join('\n') + '\n';
+  } else if (typeof payload.raw === 'string') {
+    const err = validateJsonl(payload.raw);
+    if (err) return fail(422, err);
+    outText = payload.raw.endsWith('\n') ? payload.raw : payload.raw + '\n';
+  } else {
+    return fail(400, 'Expected { events: [...] } or { raw: "..." }');
+  }
+
+  let current;
+  try { current = await fsp.stat(file); }
+  catch { return fail(404, 'Session not found'); }
+  const bad = checkMtime(current, payload.expectedMtime, payload.force);
+  if (bad) return fail(bad[0], bad[1]);
+
+  // { range: {start, end} } replaces only that slice of a windowed session.
+  if (payload.range) {
+    const { start, end } = payload.range;
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start) {
+      return fail(400, 'range must be {start, end} integers with 0 <= start <= end');
+    }
+    const newLines = outText.split('\n').filter((l) => l.trim());
+    await spliceFile(file, start, end, newLines, current.mode);
+  } else {
+    await atomicWrite(file, outText, current.mode);
+  }
+  const st = await fsp.stat(file);
+  // Only top-level sessions are T3 threads; subagent transcripts aren't.
+  let t3 = null;
+  if (rel.length === 1 && payload.syncT3 !== false) {
+    const objs = Array.isArray(payload.events) ? payload.events
+      : outText.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+    t3 = syncToT3(rel[0].replace(/\.jsonl$/, ''), objs);
+  }
+  return json(200, { ok: true, mtime: st.mtimeMs, size: st.size, t3 });
+}
+
+// --- Generic file API -----------------------------------------------------
+//
+// Any file under ~/.claude/projects/<project>/ — session .jsonl, subagent
+// transcripts, tool-results, workflow scripts, memory notes, custom titles.
+//   GET    /api/file/<project>/<...path>   raw bytes + X-Mtime / X-Kind headers
+//   PUT    /api/file/<project>/<...path>   raw body; X-Expected-Mtime or X-Force
+//                                          (X-Create: 1 to make a new file)
+//   DELETE /api/file/<project>/<...path>   X-Expected-Mtime or X-Force
+// Bodies are the file's bytes, not JSON, so a 400 MB session isn't escaped
+// and re-wrapped on the way through.
+
+const KIND_BY_EXT = {
+  '.jsonl': 'jsonl', '.json': 'json',
+  '.png': 'image', '.jpg': 'image', '.jpeg': 'image', '.gif': 'image', '.webp': 'image',
+  '.pdf': 'pdf',
+};
+const RAW_MIME = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+  '.webp': 'image/webp', '.pdf': 'application/pdf',
+};
+
+async function fileKind(file) {
+  const ext = path.extname(file).toLowerCase();
+  if (KIND_BY_EXT[ext]) return KIND_BY_EXT[ext];
+  const fh = await fsp.open(file, 'r');
+  try {
+    const buf = Buffer.alloc(SNIFF_BYTES);
+    const { bytesRead } = await fh.read(buf, 0, SNIFF_BYTES, 0);
+    return looksLikeText(buf.subarray(0, bytesRead)) ? 'text' : 'binary';
+  } finally { await fh.close(); }
+}
+
+async function getFile(file) {
+  let st;
+  try { st = await fsp.stat(file); } catch { return fail(404, 'File not found'); }
+  if (!st.isFile()) return fail(400, 'Not a file');
+  const kind = await fileKind(file);
+  const ext = path.extname(file).toLowerCase();
+  return { status: 200, body: await fsp.readFile(file), headers: {
+    'Content-Type': RAW_MIME[ext] || (kind === 'binary' ? 'application/octet-stream' : 'text/plain; charset=utf-8'),
+    'X-Content-Type-Options': 'nosniff',
+    // Keep a hostile file (e.g. an .html saved by a tool) from running as a page.
+    'Content-Security-Policy': "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox",
+    'X-Mtime': String(st.mtimeMs),
+    'X-Kind': kind,
+    'X-Size': String(st.size),
+  } };
+}
+
+async function putFile(file, req) {
+  const create = req.headers['x-create'] === '1';
+  const force = req.headers['x-force'] === '1';
+  const expected = req.headers['x-expected-mtime'] != null ? Number(req.headers['x-expected-mtime']) : null;
+  let current = null;
+  try { current = await fsp.stat(file); } catch { /* new file */ }
+  if (create) {
+    if (current) return fail(409, 'File already exists');
+    try { await fsp.stat(path.dirname(file)); } catch { return fail(404, 'Parent folder not found'); }
+  } else {
+    if (!current) return fail(404, 'File not found');
+    if (!current.isFile()) return fail(400, 'Not a file');
+    const bad = checkMtime(current, expected, force);
+    if (bad) return fail(bad[0], bad[1]);
+  }
+  const body = req.body;
+  const ext = path.extname(file).toLowerCase();
+  // Malformed JSON here would break Claude Code's own loader, so refuse it.
+  if (ext === '.jsonl' || ext === '.json') {
+    let text;
+    try { text = body.toString('utf8'); } catch (e) { return fail(413, e.message); }
+    if (ext === '.jsonl') {
+      const err = validateJsonl(text);
+      if (err) return fail(422, err);
+    } else {
+      try { JSON.parse(text); } catch (e) { return fail(422, 'Invalid JSON: ' + e.message); }
+    }
+  }
+  // Re-check right before the write: the body upload can take a while.
+  if (current) {
+    try {
+      const again = await fsp.stat(file);
+      if (again.mtimeMs !== current.mtimeMs) return fail(409, 'File changed on disk during upload. Reload to merge.');
+    } catch { return fail(404, 'File vanished'); }
+  }
+  await atomicWrite(file, body, current ? current.mode : 0o600);
+  const st = await fsp.stat(file);
+  return json(200, { ok: true, mtime: st.mtimeMs, size: st.size });
+}
+
+async function deleteFile(file, req) {
+  let current;
+  try { current = await fsp.stat(file); } catch { return fail(404, 'File not found'); }
+  if (!current.isFile()) return fail(400, 'Only files can be deleted');
+  const force = req.headers['x-force'] === '1';
+  const expected = req.headers['x-expected-mtime'] != null ? Number(req.headers['x-expected-mtime']) : null;
+  const bad = checkMtime(current, expected, force);
+  if (bad) return fail(bad[0], bad[1]);
+  await fsp.unlink(file);
+  return json(200, { ok: true });
+}
+
+
+// --- T3 Code sync ----------------------------------------------------------
+//
+// T3 Code draws a chat from its own SQLite database (statev2.sqlite), not from
+// Claude's JSONL. After a session save, mirror text edits into it so T3 shows
+// them, while T3 keeps running:
+//   - orchestration_v2_projection_messages / _turn_items: what T3 reads,
+//   - a fresh message.updated / turn-item.updated event per change, appended
+//     to orchestration_events, so T3's replay and its clients' event resume
+//     agree with the rows. (T3 numbers stream versions with MAX()+1 at insert
+//     time, so appending here can't clash with its own writes.)
+// Search stays right on its own: triggers on the messages table reindex.
+//
+// Matching: T3 names an assistant text block `<message.id>:text:<n>`, n
+// counting text blocks across every JSONL entry that shares that message.id.
+// Only assistant text is synced. User prompts in T3 carry extra framing, and
+// tool calls and thinking have their own shapes, so those are left alone.
+// An open chat in T3 updates when it's reopened or the app reloads.
+
+function t3DbPath() {
+  const base = process.env.T3CODE_HOME || path.join(os.homedir(), '.t3');
+  return path.join(base, 'userdata', 'statev2.sqlite');
+}
+
+function openT3Db(readOnly) {
+  let DatabaseSync;
+  try { ({ DatabaseSync } = require('node:sqlite')); } catch { return null; }
+  const file = t3DbPath();
+  if (!fs.existsSync(file)) return null;
+  const db = new DatabaseSync(file, { readOnly });
+  db.exec('PRAGMA busy_timeout = 5000');
+  return db;
+}
+
+// sessionId (the JSONL file name) -> T3 thread id, or null.
+function findT3Thread(db, sessionId) {
+  const row = db.prepare(
+    `SELECT thread_id FROM orchestration_v2_projection_provider_threads
+     WHERE payload_json LIKE ? AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ?
+     LIMIT 1`).get('%' + sessionId + '%', sessionId);
+  return row ? row.thread_id : null;
+}
+
+// Assistant text blocks in JSONL order: Map(nativeId -> text).
+function assistantTexts(objs) {
+  const counts = new Map();
+  const out = new Map();
+  for (const o of objs) {
+    if (!o || o.type !== 'assistant' || o.isSidechain || !o.message || !o.message.id) continue;
+    const content = o.message.content;
+    if (!Array.isArray(content)) continue;
+    for (const b of content) {
+      if (!b || b.type !== 'text') continue;
+      const n = counts.get(o.message.id) || 0;
+      counts.set(o.message.id, n + 1);
+      out.set(`${o.message.id}:text:${n}`, typeof b.text === 'string' ? b.text : '');
+    }
+  }
+  return out;
+}
+
+const encItem = (nativeId) => encodeURIComponent(nativeId);
+
+function t3Status(sessionId) {
+  let db;
+  try { db = openT3Db(true); } catch (e) { return { available: false, reason: e.message }; }
+  if (!db) return { available: false };
+  try {
+    const threadId = findT3Thread(db, sessionId);
+    return { available: true, threadId };
+  } finally { db.close(); }
+}
+
+// Mirror changed assistant text into T3. `objs` is the session as now saved
+// (or the saved window of it). Returns {threadId, updated} or {skipped}.
+function syncToT3(sessionId, objs) {
+  let db;
+  try { db = openT3Db(false); } catch (e) { return { error: 'Could not open T3 Code database: ' + e.message }; }
+  if (!db) return { skipped: 'no T3 Code database here' };
+  try {
+    const threadId = findT3Thread(db, sessionId);
+    if (!threadId) return { skipped: 'not a T3 Code thread' };
+    const texts = assistantTexts(objs);
+    if (!texts.size) return { threadId, updated: 0 };
+    const getMsg = db.prepare(
+      `SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id = ? AND thread_id = ?`);
+    const setMsg = db.prepare(
+      `UPDATE orchestration_v2_projection_messages SET payload_json = ?, search_text = NULL WHERE message_id = ? AND thread_id = ?`);
+    const getItem = db.prepare(
+      `SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ? AND thread_id = ?`);
+    const setItem = db.prepare(
+      `UPDATE orchestration_v2_projection_turn_items SET payload_json = ? WHERE turn_item_id = ? AND thread_id = ?`);
+    const lastEvent = db.prepare(
+      `SELECT metadata_json FROM orchestration_events INDEXED BY idx_orch_events_stream_sequence
+       WHERE aggregate_kind = 'thread' AND stream_id = ? AND event_type = ? AND json_extract(payload_json, '$.id') = ?
+       ORDER BY sequence DESC LIMIT 1`);
+    const addEvent = db.prepare(
+      `INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type,
+         occurred_at, command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json,
+         application_event_version)
+       VALUES (?, 'thread', ?, (SELECT COALESCE(MAX(stream_version) + 1, 0) FROM orchestration_events
+         WHERE aggregate_kind = 'thread' AND stream_id = ?), ?, ?, NULL, NULL, NULL, 'server', ?, ?, 2)`);
+    const now = new Date().toISOString();
+    const event = (type, payload, id) => {
+      const prev = lastEvent.get(threadId, type, id);
+      addEvent.run('event:lobotomy:' + require('crypto').randomUUID(), threadId, threadId, type, now,
+        JSON.stringify(payload), prev ? prev.metadata_json : '{}');
+    };
+    let updated = 0;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const [nativeId, text] of texts) {
+        const msgId = 'message:provider:claudeAgent:native-item:' + encItem(nativeId);
+        const itemId = 'turn-item:provider:claudeAgent:native-item:' + encItem(nativeId);
+        const m = getMsg.get(msgId, threadId);
+        if (m) {
+          const p = JSON.parse(m.payload_json);
+          if (p.text !== text && !p.streaming) {
+            p.text = text; p.updatedAt = now;
+            setMsg.run(JSON.stringify(p), msgId, threadId);
+            event('message.updated', p, msgId);
+            updated++;
+          }
+        }
+        const it = getItem.get(itemId, threadId);
+        if (it) {
+          const p = JSON.parse(it.payload_json);
+          if (p.type === 'assistant_message' && p.text !== text && p.status !== 'running') {
+            p.text = text; p.updatedAt = now;
+            setItem.run(JSON.stringify(p), itemId, threadId);
+            event('turn-item.updated', p, itemId);
+            if (!m) updated++;
+          }
+        }
+      }
+      db.exec('COMMIT');
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw e;
+    }
+    return { threadId, updated };
+  } catch (e) {
+    return { error: 'T3 Code sync failed: ' + e.message };
+  } finally { db.close(); }
+}
+
+// --- Dispatch ---------------------------------------------------------------
+
+async function dispatch(req) {
+  const seg = req.path.split('/').filter(Boolean).map(decodeURIComponent);
+  const m = req.method;
+  const query = req.query || new URLSearchParams();
+  if (seg[0] !== 'api') return fail(404, 'Unknown route');
+  if (seg.length === 2 && seg[1] === 'info' && m === 'GET')
+    return json(200, { version: VERSION, root: PROJECTS_ROOT, host: os.hostname(), platform: process.platform });
+  if (seg.length === 2 && seg[1] === 'projects' && m === 'GET') return listProjects();
+  if (seg.length === 4 && seg[1] === 'projects' && seg[3] === 'sessions' && m === 'GET') return listSessions(seg[2]);
+  // /api/sessions/:name/:id is the original route; it's /api/jsonl for <id>.jsonl.
+  if (seg.length === 4 && seg[1] === 'sessions' && m === 'GET') return getJsonl(seg[2], [seg[3] + '.jsonl'], query);
+  if (seg.length === 4 && seg[1] === 'sessions' && m === 'PUT') return saveJsonl(seg[2], [seg[3] + '.jsonl'], req);
+  if (seg.length >= 3 && seg[1] === 'jsonl' && m === 'GET') return getJsonl(seg[2], seg.slice(3), query);
+  if (seg.length >= 3 && seg[1] === 'jsonl' && m === 'PUT') return saveJsonl(seg[2], seg.slice(3), req);
+  if (seg.length >= 3 && seg[1] === 'files' && m === 'GET') return listFiles(seg[2], seg.slice(3));
+  if (seg.length >= 4 && seg[1] === 'file') {
+    const file = projectFile(seg[2], seg.slice(3));
+    if (!file) return fail(400, 'Invalid path');
+    if (m === 'GET') return getFile(file);
+    if (m === 'PUT') return putFile(file, req);
+    if (m === 'DELETE') return deleteFile(file, req);
+  }
+  return fail(404, 'Unknown API route');
+}
+
+async function safeDispatch(req) {
+  try { return await dispatch(req); }
+  catch (e) { return fail(500, 'Server error: ' + e.message); }
+}
+
+// --- Remote helper over a terminal -------------------------------------------
+//
+// The desktop app types a one-line loader into a T3 terminal, the loader puts
+// the tty in raw mode, prints "@@LOB LOADER", reads this file as one base64
+// line, and calls serveStdio(). Everything after that is base64 lines, so no
+// byte the terminal could interpret ever crosses it.
+//
+//   app -> helper   Q <base64 gzip JSON {id, method, path, query, headers, body(base64)}>
+//                   A <id> <seq>          ack of a response chunk
+//   helper -> app   @@LOB READY <version>
+//                   @@LOB R <id> <seq> <last 0|1> <base64 chunk of gzip JSON response>
+//
+// A response goes out in CHUNK-byte pieces with at most WINDOW unacked, so a
+// big file never piles up more than a few hundred KB in T3's terminal buffer
+// (it resyncs from a bounded snapshot past 8 MiB and would lose data).
+
+const CHUNK = 48 * 1024;
+const WINDOW = 6;
+
+function serveStdio(leftover) {
+  const zlib = require('zlib');
+  const out = (line) => process.stdout.write(line + '\n');
+  const pending = new Map(); // id -> { chunks, next, acked }
+  const pump = (id) => {
+    const p = pending.get(id);
+    if (!p) return;
+    while (p.next < p.chunks.length && p.next - p.acked < WINDOW) {
+      const seq = p.next++;
+      out(`@@LOB R ${id} ${seq} ${seq === p.chunks.length - 1 ? 1 : 0} ${p.chunks[seq]}`);
+    }
+    if (p.acked >= p.chunks.length) pending.delete(id);
+  };
+  const respond = (id, res) => {
+    const packed = zlib.gzipSync(JSON.stringify({
+      status: res.status, headers: res.headers || {}, body: (res.body || Buffer.alloc(0)).toString('base64'),
+    })).toString('base64');
+    const chunks = [];
+    for (let i = 0; i < packed.length; i += CHUNK) chunks.push(packed.slice(i, i + CHUNK));
+    if (!chunks.length) chunks.push('');
+    pending.set(id, { chunks, next: 0, acked: 0 });
+    pump(id);
+  };
+  const handle = (line) => {
+    line = line.replace(/\r$/, '');
+    if (line.startsWith('A ')) {
+      const [, id, seq] = line.split(' ');
+      const p = pending.get(id);
+      if (p) { p.acked = Math.max(p.acked, Number(seq) + 1); pump(id); }
+    } else if (line.startsWith('Q ')) {
+      let msg;
+      try { msg = JSON.parse(zlib.gunzipSync(Buffer.from(line.slice(2), 'base64')).toString('utf8')); }
+      catch { return; }
+      safeDispatch({
+        method: msg.method, path: msg.path, query: new URLSearchParams(msg.query || ''),
+        headers: msg.headers || {}, body: Buffer.from(msg.body || '', 'base64'),
+      }).then((res) => respond(String(msg.id), res));
+    } else if (line === 'BYE') {
+      process.exit(0);
+    }
+  };
+  let buf = leftover || '';
+  const drain = () => {
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); if (l) handle(l); }
+  };
+  process.stdin.setEncoding('latin1');
+  process.stdin.on('data', (d) => { buf += d; drain(); });
+  process.stdin.on('end', () => process.exit(0));
+  process.stdin.resume();
+  out(`@@LOB READY ${VERSION}`);
+  drain();
+}
+
+module.exports = { dispatch: safeDispatch, serveStdio, PROJECTS_ROOT, VERSION, MAX_BODY, safeJoin, extractText, syncToT3, assistantTexts };

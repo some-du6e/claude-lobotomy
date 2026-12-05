@@ -12,7 +12,18 @@ const state = {
   events: [],              // [{ uid, obj, text, collapsed, dirty, error }]
   uidSeq: 1,
   filter: '',
+  files: [],               // every file in the current project (from /api/files)
+  doc: null,               // open file: { rel: [..segments], kind, mtime, size }
+  win: null,               // jsonl window: { start, end, total, windowed }
+  textDirty: false,        // text/json file editor has unsaved edits
+  showFiles: false,        // session-files panel open
 };
+const enc = encodeURIComponent;
+const DESKTOP = !!(window.lobotomy && window.lobotomy.desktop);
+state.machine = 'local';
+// '/api/x' -> the current machine's API. In the browser version there's only one.
+const A = (p) => (DESKTOP ? `/m/${enc(state.machine)}${p}` : p);
+const relUrl = (base) => A(`${base}/${enc(state.currentProject.name)}/${state.doc.rel.map(enc).join('/')}`);
 
 /* ---------------- DOM ---------------- */
 const $ = (id) => document.getElementById(id);
@@ -42,6 +53,15 @@ const TYPE_COLORS = {
   mode:      { bg: 'rgba(242,184,102,0.16)', fg: '#f4c37e' },
   'permission-mode': { bg: 'rgba(242,184,102,0.12)', fg: '#e8b877' },
   'last-prompt': { bg: 'rgba(154,161,180,0.12)', fg: '#9aa1b4' },
+  'custom-title': { bg: 'rgba(255,143,199,0.12)', fg: '#ff9fd0' },
+  'ai-title':  { bg: 'rgba(255,143,199,0.12)', fg: '#ff9fd0' },
+  'agent-name':{ bg: 'rgba(255,143,199,0.12)', fg: '#ff9fd0' },
+  'queue-operation': { bg: 'rgba(110,168,254,0.10)', fg: '#7fa6e0' },
+  'api-request': { bg: 'rgba(154,161,180,0.10)', fg: '#8c93a6' },
+  'api-request-blob': { bg: 'rgba(154,161,180,0.10)', fg: '#8c93a6' },
+  'api-request-shape': { bg: 'rgba(154,161,180,0.10)', fg: '#8c93a6' },
+  'pr-link':   { bg: 'rgba(89,212,153,0.12)', fg: '#6fe0a8' },
+  'cost-state':{ bg: 'rgba(242,184,102,0.12)', fg: '#e8b877' },
 };
 function typeStyle(t) {
   if (TYPE_COLORS[t]) return TYPE_COLORS[t];
@@ -64,8 +84,12 @@ function extractText(content) {
         return '↩︎ ' + (typeof c === 'string' ? c : extractText(c));
       }
       if (b.type === 'thinking') return '💭 ' + (b.thinking || '');
+      if (b.type === 'redacted_thinking') return '💭 (redacted)';
       if (b.type === 'image') return '🖼 image';
-      return '';
+      if (b.type === 'document') return '📄 document';
+      if (b.type === 'tool_reference') return `🔗 ${b.tool_name || b.name || 'tool'}`;
+      if (b.type === 'tool_addition') return '➕ tool';
+      return b.type ? `[${b.type}]` : '';
     }).join('  ');
   }
   return '';
@@ -75,6 +99,14 @@ function summarize(obj) {
   if (obj.message && obj.message.content != null) return extractText(obj.message.content);
   if (typeof obj.content === 'string') return obj.content;
   if (obj.summary) return String(obj.summary);
+  if (obj.customTitle) return 'title: ' + obj.customTitle;
+  if (obj.aiTitle) return 'ai title: ' + obj.aiTitle;
+  if (obj.agentName) return 'agent: ' + obj.agentName;
+  if (obj.prUrl) return obj.prUrl;
+  if (obj.operation) return obj.operation + (obj.content ? ': ' + obj.content : '');
+  if (obj.totalCostUSD != null) return '$' + Number(obj.totalCostUSD).toFixed(2);
+  if (Array.isArray(obj.tools)) return 'tools: ' + obj.tools.join(', ');
+  if (obj.type === 'system' && obj.subtype) return obj.subtype + (obj.content ? ': ' + obj.content : '');
   if (obj.lastPrompt) return String(obj.lastPrompt);
   if (obj.mode) return 'mode: ' + obj.mode;
   if (obj.permissionMode) return 'permission: ' + obj.permissionMode;
@@ -106,6 +138,7 @@ function fmtAgo(ms) {
 }
 
 /* ---------------- API ---------------- */
+function isJsonl(rel) { return /\.jsonl$/i.test(rel[rel.length - 1] || ''); }
 async function api(url, opts) {
   const res = await fetch(url, opts);
   const data = await res.json().catch(() => ({}));
@@ -117,8 +150,10 @@ async function api(url, opts) {
 function toast(msg, kind = '') {
   const t = el('div', 'toast ' + kind, msg);
   $('toast-wrap').appendChild(t);
-  setTimeout(() => { t.style.opacity = '0'; t.style.transition = 'opacity .3s'; }, 3200);
-  setTimeout(() => t.remove(), 3600);
+  // Long messages (like the T3 Code note after a save) need longer to read.
+  const ms = Math.max(3200, msg.length * 60);
+  setTimeout(() => { t.style.opacity = '0'; t.style.transition = 'opacity .3s'; }, ms);
+  setTimeout(() => t.remove(), ms + 400);
 }
 
 /* ---------------- Projects sidebar ---------------- */
@@ -126,14 +161,18 @@ async function loadProjects() {
   state.view = 'projects';
   $('side-back').hidden = true;
   $('sidebar-title').textContent = 'Projects';
-  $('sidebar-list').innerHTML = '<div class="loading">Loading…</div>';
+  $('sidebar-list').innerHTML = `<div class="loading">${state.machine === 'local' ? 'Loading…' : 'Connecting to ' + machineLabel() + '…'}</div>`;
+  const forMachine = state.machine;
   try {
-    const data = await api('/api/projects');
+    const data = await api(A('/api/projects'));
+    if (forMachine !== state.machine) return;
     state.projects = data.projects;
     renderProjects();
     playEnter($('sidebar-list'));
   } catch (e) {
+    if (forMachine !== state.machine) return;
     $('sidebar-list').innerHTML = '';
+    $('sidebar-list').appendChild(el('div', 'loading err-text', e.message));
     toast(e.message, 'err');
   }
 }
@@ -151,6 +190,7 @@ function renderProjects() {
     const sub = el('div', 'si-sub', p.name);
     const meta = el('div', 'si-meta');
     meta.appendChild(el('span', null, `${p.sessions} session${p.sessions === 1 ? '' : 's'}`));
+    if (p.memory) meta.appendChild(el('span', null, `· ${p.memory} memory`));
     meta.appendChild(el('span', null, '· ' + fmtAgo(p.lastModified)));
     item.append(title, sub, meta);
     item.onclick = () => openProject(p);
@@ -162,6 +202,7 @@ function renderProjects() {
 async function openProject(p) {
   state.currentProject = p;
   state.view = 'sessions';
+  state.sideTab = state.sideTab || 'sessions';
   state.filter = '';
   $('side-filter').value = '';
   $('side-back').hidden = false;
@@ -170,8 +211,12 @@ async function openProject(p) {
   $('sidebar-list').innerHTML = '<div class="loading">Loading sessions…</div>';
   renderBreadcrumb();
   try {
-    const data = await api(`/api/projects/${encodeURIComponent(p.name)}/sessions`);
+    const [data, files] = await Promise.all([
+      api(A(`/api/projects/${enc(p.name)}/sessions`)),
+      api(A(`/api/files/${enc(p.name)}`)),
+    ]);
     state.sessions = data.sessions;
+    state.files = files.files;
     renderSessions();
     playEnter($('sidebar-list'));
   } catch (e) {
@@ -179,41 +224,156 @@ async function openProject(p) {
     toast(e.message, 'err');
   }
 }
+async function refreshFiles() {
+  if (!state.currentProject) return;
+  try { state.files = (await api(A(`/api/files/${enc(state.currentProject.name)}`))).files; } catch { /* keep old */ }
+}
+// Files that aren't a session transcript or inside a session's folder.
+function projectLevelFiles() {
+  const ids = new Set(state.sessions.map((s) => s.id));
+  return state.files.filter((f) => {
+    const first = f.path.split('/')[0];
+    if (ids.has(first)) return false;                       // <id>/...
+    if (ids.has(first.replace(/\.jsonl$/, '')) && !f.path.includes('/')) return false; // <id>.jsonl
+    return true;
+  });
+}
+function sessionFiles(id) {
+  return state.files.filter((f) => f.path.startsWith(id + '/'));
+}
 function renderSessions() {
   const list = $('sidebar-list');
   list.innerHTML = '';
+  const tabs = el('div', 'side-tabs');
+  const loose = projectLevelFiles();
+  for (const [k, label] of [['sessions', `Sessions (${state.sessions.length})`], ['files', `Files (${loose.length})`]]) {
+    const t = el('button', 'side-tab' + (state.sideTab === k ? ' active' : ''), label);
+    t.onclick = () => { state.sideTab = k; renderSessions(); };
+    tabs.appendChild(t);
+  }
+  list.appendChild(tabs);
   const f = state.filter.toLowerCase();
-  const items = state.sessions.filter((s) =>
-    !f || s.id.toLowerCase().includes(f) || (s.firstPrompt || '').toLowerCase().includes(f));
-  if (!items.length) { list.innerHTML = '<div class="loading">No sessions match.</div>'; return; }
+  if (state.sideTab === 'files') return renderLooseFiles(list, loose, f);
+  const items = state.sessions.filter((s) => !f ||
+    [s.id, s.firstPrompt, s.title].some((x) => (x || '').toLowerCase().includes(f)));
+  if (!items.length) { list.appendChild(el('div', 'loading', 'No sessions match.')); return; }
   for (const s of items) {
     const item = el('div', 'side-item');
     if (state.currentSession && state.currentSession.id === s.id) item.classList.add('active');
-    item.appendChild(el('div', 'si-title', s.firstPrompt || '(no prompt)'));
+    item.appendChild(el('div', 'si-title', s.title || s.firstPrompt || '(no prompt)'));
+    if (s.title && s.firstPrompt) item.appendChild(el('div', 'si-prompt', s.firstPrompt));
     item.appendChild(el('div', 'si-sub', s.id));
     const meta = el('div', 'si-meta');
     meta.appendChild(el('span', null, `${s.events} events`));
     meta.appendChild(el('span', null, '· ' + fmtBytes(s.size)));
+    if (s.extras) meta.appendChild(el('span', null, `· +${s.extras} files`));
     meta.appendChild(el('span', null, '· ' + fmtAgo(s.mtime)));
     item.appendChild(meta);
     item.onclick = () => openSession(s);
     list.appendChild(item);
   }
 }
+function renderLooseFiles(list, files, f) {
+  const add = el('button', 'btn ghost side-new', '+ New memory note');
+  add.onclick = newMemoryNote;
+  list.appendChild(add);
+  const items = files.filter((x) => !f || x.path.toLowerCase().includes(f));
+  if (!items.length) { list.appendChild(el('div', 'loading', 'No files.')); return; }
+  for (const x of items) {
+    const item = el('div', 'side-item');
+    if (state.doc && !state.currentSession && state.doc.rel.join('/') === x.path) item.classList.add('active');
+    item.appendChild(el('div', 'si-title mono', x.path));
+    const meta = el('div', 'si-meta');
+    meta.appendChild(el('span', null, fmtBytes(x.size)));
+    meta.appendChild(el('span', null, '· ' + fmtAgo(x.mtime)));
+    item.appendChild(meta);
+    item.onclick = () => { if (confirmDiscard()) { state.currentSession = null; openDoc(x.path.split('/')); renderSessions(); } };
+    list.appendChild(item);
+  }
+}
+async function newMemoryNote() {
+  const name = prompt('New memory file name (inside memory/):', 'note.md');
+  if (!name) return;
+  if (/[\\/]|^\.\.?$/.test(name)) { toast('Use a plain file name, no slashes', 'err'); return; }
+  try {
+    await fetch(A(`/api/file/${enc(state.currentProject.name)}/memory/${enc(name)}`),
+      { method: 'PUT', headers: { 'X-Create': '1' }, body: '' }).then(async (r) => {
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'HTTP ' + r.status);
+    });
+  } catch (e) {
+    // memory/ may not exist yet; there's no mkdir route on purpose.
+    toast(e.message === 'Parent folder not found' ? 'This project has no memory/ folder yet' : e.message, 'err');
+    return;
+  }
+  await refreshFiles();
+  state.currentSession = null;
+  renderSessions();
+  openDoc(['memory', name]);
+}
+function confirmDiscard() {
+  return !isDirty() || confirm('Discard unsaved changes?');
+}
 
-/* ---------------- Load a session into the editor ---------------- */
+/* ---------------- Load a session / any file into the editor ---------------- */
 async function openSession(s) {
-  if (state.events.some((e) => e.dirty) && !confirm('Discard unsaved changes?')) return;
+  if (!confirmDiscard()) return;
   state.currentSession = s;
   renderSessions();
+  await openDoc([s.id + '.jsonl'], true);
+}
+
+// The strip above the toolbar: every file that belongs to the open session.
+function renderFileBar() {
+  const bar = $('file-bar');
+  bar.innerHTML = '';
+  const s = state.currentSession;
+  if (!s) { bar.hidden = true; return; }
+  bar.hidden = false;
+  const files = [{ path: s.id + '.jsonl', size: s.size, label: 'transcript' }, ...sessionFiles(s.id)];
+  const cur = state.doc ? state.doc.rel.join('/') : '';
+  const head = el('button', 'fb-toggle', `Session files (${files.length}) ${state.showFiles ? '▴' : '▾'}`);
+  head.onclick = () => { state.showFiles = !state.showFiles; renderFileBar(); };
+  bar.appendChild(head);
+  bar.appendChild(el('span', 'fb-current mono', cur.startsWith(s.id + '/') ? cur.slice(s.id.length + 1) : 'transcript'));
+  if (!state.showFiles) return;
+  const listEl = el('div', 'fb-list');
+  for (const f of files) {
+    const label = f.label || f.path.slice(s.id.length + 1);
+    const chip = el('button', 'fb-file' + (f.path === cur ? ' active' : ''));
+    chip.appendChild(el('span', 'mono', label));
+    chip.appendChild(el('span', 'fb-size', fmtBytes(f.size)));
+    chip.onclick = () => { if (f.path !== cur && confirmDiscard()) openDoc(f.path.split('/')); };
+    listEl.appendChild(chip);
+  }
+  bar.appendChild(listEl);
+}
+
+async function openDoc(rel, fresh) {
+  state.doc = { rel, kind: isJsonl(rel) ? 'jsonl' : null };
+  state.t3 = null;
+  renderT3Chip();
+  state.win = null;
+  state.textDirty = false;
+  state._structurallyDirty = false;
+  state.events = [];
   $('empty-state').hidden = true;
   $('editor').hidden = false;
-  $('events').innerHTML = '<div class="loading">Loading events…</div>';
+  renderFileBar();
   renderBreadcrumb();
+  if (state.doc.kind === 'jsonl') await loadJsonlWindow(0, fresh);
+  else await loadPlainFile();
+}
+
+async function loadJsonlWindow(start, animate) {
+  state.editorView = 'structured';
+  syncViewToggle();
+  $('events').innerHTML = '<div class="loading">Loading events…</div>';
   try {
-    const data = await api(
-      `/api/sessions/${encodeURIComponent(state.currentProject.name)}/${encodeURIComponent(s.id)}`);
+    const data = await api(relUrl('/api/jsonl') + (start ? `?start=${start}` : ''));
     state.sessionMeta = { mtime: data.mtime, size: data.size, endsWithNewline: data.endsWithNewline };
+    state.win = { start: data.start, end: data.end, total: data.total, windowed: data.windowed };
+    state.t3 = data.t3 && data.t3.threadId ? data.t3 : null;
+    renderT3Chip();
     state.events = data.events.map((ev) => ({
       uid: state.uidSeq++,
       obj: ev.parsed,
@@ -223,15 +383,130 @@ async function openSession(s) {
       error: ev.parseError,
       editMode: 'form',
     }));
-    state.editorView = 'structured';
-    syncViewToggle();
+    state._structurallyDirty = false;
+    renderPager();
     renderEvents();
-    playEnter($('events'));
+    if (animate) playEnter($('events'));
     updateSaveState();
   } catch (e) {
     $('events').innerHTML = '';
     toast(e.message, 'err');
   }
+}
+function renderPager() {
+  const w = state.win;
+  $('pager').hidden = !(w && w.windowed);
+  if (!w || !w.windowed) return;
+  $('pg-label').textContent = `lines ${w.start}–${w.end - 1} of ${w.total}`;
+  $('pg-prev').disabled = w.start <= 0;
+  $('pg-next').disabled = w.end >= w.total;
+}
+function pageBy(dir) {
+  const w = state.win;
+  if (!w || !w.windowed || !confirmDiscard()) return;
+  const size = Math.max(1, w.end - w.start) || 1500;
+  loadJsonlWindow(Math.max(0, dir < 0 ? w.start - size : w.end), true);
+}
+
+// Non-JSONL files: text/JSON in a textarea, images/PDFs previewed, anything
+// else replaceable by upload.
+async function loadPlainFile() {
+  state.editorView = 'file';
+  syncViewToggle();
+  const view = $('file-view');
+  view.innerHTML = '<div class="loading">Loading…</div>';
+  const url = relUrl('/api/file');
+  let res;
+  try { res = await fetch(url); } catch (e) { toast(e.message, 'err'); return; }
+  if (!res.ok) { view.innerHTML = ''; toast((await res.json().catch(() => ({}))).error || 'HTTP ' + res.status, 'err'); return; }
+  const kind = res.headers.get('X-Kind');
+  state.doc.kind = kind;
+  state.sessionMeta = { mtime: Number(res.headers.get('X-Mtime')), size: Number(res.headers.get('X-Size')) };
+  $('doc-info').hidden = false;
+  $('doc-info').textContent = `${kind} · ${fmtBytes(state.sessionMeta.size)}`;
+  view.innerHTML = '';
+  if (kind === 'text' || kind === 'json') {
+    let text = await res.text();
+    if (kind === 'json') { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { /* show as-is */ } }
+    const ta = el('textarea', 'raw-editor file-editor');
+    ta.id = 'file-editor'; ta.spellcheck = false; ta.value = text;
+    ta.onkeydown = (e) => handleTab(e, ta);
+    const status = el('div', 'raw-status'); status.id = 'file-status';
+    ta.oninput = () => { state.textDirty = true; validateFileText(); updateSaveState(); };
+    view.append(ta, status);
+    validateFileText();
+  } else {
+    res.body && res.body.cancel && res.body.cancel();
+    const box = el('div', 'file-binary');
+    if (kind === 'image') { const img = el('img', 'file-img'); img.src = url + '?t=' + Date.now(); box.appendChild(img); }
+    else if (kind === 'pdf') {
+      const a = el('a', 'btn ghost', 'Open PDF in a new tab'); a.href = url; a.target = '_blank'; a.rel = 'noopener';
+      box.appendChild(a);
+    } else box.appendChild(el('p', 'hint', 'Binary file — not editable as text.'));
+    const dl = el('a', 'btn ghost', 'Download'); dl.href = url; dl.download = state.doc.rel[state.doc.rel.length - 1];
+    const up = el('label', 'btn ghost', 'Replace with file…');
+    const inp = el('input'); inp.type = 'file'; inp.hidden = true;
+    inp.onchange = async () => {
+      const f = inp.files[0]; if (!f) return;
+      if (!confirm(`Overwrite ${state.doc.rel.join('/')} with ${f.name}?`)) return;
+      await putPlain(await f.arrayBuffer());
+    };
+    up.appendChild(inp);
+    const row = el('div', 'file-actions'); row.append(dl, up);
+    box.appendChild(row);
+    view.appendChild(box);
+  }
+  updateSaveState();
+}
+function validateFileText() {
+  const ta = $('file-editor'); const st = $('file-status');
+  if (!ta || !st) return;
+  st.className = 'raw-status';
+  if (state.doc.kind === 'json') {
+    try { JSON.parse(ta.value); st.textContent = '✓ valid JSON'; st.classList.add('ok'); }
+    catch (e) { st.textContent = '⚠ ' + e.message; st.classList.add('err'); }
+  } else st.textContent = `${ta.value.split('\n').length} lines`;
+}
+function fileTextError() {
+  const ta = $('file-editor');
+  if (!ta || state.doc.kind !== 'json') return null;
+  try { JSON.parse(ta.value); return null; } catch (e) { return e.message; }
+}
+async function putPlain(body) {
+  const btn = $('btn-save');
+  btn.disabled = true; btn.textContent = 'Saving…';
+  try {
+    const r = await fetch(relUrl('/api/file'), { method: 'PUT',
+      headers: { 'X-Expected-Mtime': String(state.sessionMeta.mtime) }, body });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || 'HTTP ' + r.status);
+    state.sessionMeta.mtime = data.mtime;
+    state.textDirty = false;
+    toast('Saved', 'ok');
+    refreshFiles().then(renderFileBar);
+    if (state.doc.kind !== 'text' && state.doc.kind !== 'json') await loadPlainFile();
+  } catch (e) {
+    toast(String(e.message).includes('changed on disk') ? 'File changed on disk. Reload before saving.' : 'Save failed: ' + e.message, 'err');
+  } finally {
+    btn.textContent = 'Save';
+    updateSaveState();
+  }
+}
+async function deleteCurrentFile() {
+  if (!state.doc) return;
+  const name = state.doc.rel.join('/');
+  if (!confirm(`Permanently delete ${name}?\n\nThere is no undo.`)) return;
+  try {
+    const r = await fetch(relUrl('/api/file'), { method: 'DELETE',
+      headers: { 'X-Expected-Mtime': String(state.sessionMeta.mtime) } });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || 'HTTP ' + r.status);
+  } catch (e) { toast('Delete failed: ' + e.message, 'err'); return; }
+  toast('Deleted ' + name, 'ok');
+  const wasTranscript = state.currentSession && name === state.currentSession.id + '.jsonl';
+  state.textDirty = false; state._structurallyDirty = false; state.events = [];
+  if (wasTranscript || !state.currentSession) { await openProject(state.currentProject); showEmpty(); }
+  else { await refreshFiles(); openDoc([state.currentSession.id + '.jsonl']); }
 }
 
 /* ---------------- Render events ---------------- */
@@ -266,7 +541,7 @@ function renderEvent(ev, i, type, role, summary) {
   // Head
   const head = el('div', 'event-head');
   head.appendChild(el('span', 'ev-caret', '▾'));
-  head.appendChild(el('span', 'ev-index', String(i)));
+  head.appendChild(el('span', 'ev-index', String((state.win ? state.win.start : 0) + i)));
   const badge = el('span', 'ev-badge', type);
   const st = typeStyle(type);
   badge.style.background = st.bg; badge.style.color = st.fg;
@@ -563,7 +838,8 @@ function deleteEvent(i) {
 }
 function addEvent() {
   const template = state.currentSession
-    ? { type: 'user', sessionId: state.currentSession.id, message: { role: 'user', content: '' } }
+    ? { type: 'user', sessionId: state.currentSession.id, uuid: crypto.randomUUID ? crypto.randomUUID() : undefined,
+        timestamp: new Date().toISOString(), message: { role: 'user', content: '' } }
     : { type: 'user', message: { role: 'user', content: '' } };
   state.events.push({ uid: state.uidSeq++, obj: template,
     text: JSON.stringify(template, null, 2), collapsed: false, dirty: true, error: null, editMode: 'form' });
@@ -579,9 +855,12 @@ function markGlobalDirty() {
 
 /* ---------------- Save state ---------------- */
 function isDirty() {
-  return state._structurallyDirty || state.events.some((e) => e.dirty);
+  return state.textDirty || state._structurallyDirty || state.events.some((e) => e.dirty);
 }
-function hasErrors() { return state.events.some((e) => e.error); }
+function hasErrors() {
+  if (state.editorView === 'file') return !!fileTextError();
+  return state.events.some((e) => e.error);
+}
 function updateSaveState() {
   const dirty = isDirty();
   const btn = $('btn-save');
@@ -591,38 +870,55 @@ function updateSaveState() {
   if (dirty) {
     actions.appendChild(el('span', 'dirty-dot'));
     actions.appendChild(el('span', 'save-hint',
-      hasErrors() ? 'Fix invalid events to save' : 'Unsaved changes'));
-  } else if (state.currentSession) {
+      hasErrors() ? 'Fix invalid content to save' : 'Unsaved changes'));
+  } else if (state.doc) {
     actions.appendChild(el('span', 'save-hint', 'Saved'));
   }
 }
 
 /* ---------------- Save ---------------- */
+// In a windowed (huge) session only the loaded slice is sent; the server
+// splices it back into the file in place of lines [start, end).
+function rangePart() {
+  const w = state.win;
+  return w && w.windowed ? { range: { start: w.start, end: w.end } } : {};
+}
 async function save() {
+  if (state.editorView === 'file') {
+    if (fileTextError()) { toast('Invalid JSON.', 'err'); return; }
+    return putPlain($('file-editor').value);
+  }
   if (state.editorView === 'raw') return saveRaw();
   if (hasErrors()) { toast('Some events are invalid JSON.', 'err'); return; }
   const events = state.events.map((e) => e.obj);
-  await doSave({ events, expectedMtime: state.sessionMeta.mtime });
+  await doSave({ events, expectedMtime: state.sessionMeta.mtime, ...rangePart() }, events.length);
 }
 async function saveRaw() {
   const raw = $('raw-editor').value;
-  await doSave({ raw, expectedMtime: state.sessionMeta.mtime });
+  const count = raw.split('\n').filter((l) => l.trim()).length;
+  await doSave({ raw, expectedMtime: state.sessionMeta.mtime, ...rangePart() }, count);
 }
-async function doSave(payload) {
+async function doSave(payload, count) {
   const btn = $('btn-save');
   btn.disabled = true; btn.textContent = 'Saving…';
   try {
-    const data = await api(
-      `/api/sessions/${encodeURIComponent(state.currentProject.name)}/${encodeURIComponent(state.currentSession.id)}`,
+    const data = await api(relUrl('/api/jsonl'),
       { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     state.sessionMeta.mtime = data.mtime;
+    state.sessionMeta.size = data.size;
+    if (state.win) {
+      const delta = count - (state.win.end - state.win.start);
+      state.win.end = state.win.start + count;
+      state.win.total += delta;
+      renderPager();
+    }
     state.events.forEach((e) => (e.dirty = false));
     state._structurallyDirty = false;
-    toast('Saved', 'ok');
-    // Refresh session list metadata (size/mtime/prompt may have changed).
-    if (state.editorView === 'raw') await reloadSession(true);
+    toast(t3SaveMessage(data.t3), data.t3 && data.t3.error ? 'err' : 'ok');
+    if (state.editorView === 'raw') await loadJsonlWindow(state.win ? state.win.start : 0);
     else renderEvents();
     updateSaveState();
+    refreshFiles().then(renderFileBar);
   } catch (e) {
     if (String(e.message).includes('changed on disk')) {
       toast('File changed on disk. Reload before saving.', 'err');
@@ -634,20 +930,44 @@ async function doSave(payload) {
 }
 
 async function reloadSession(silent) {
-  if (!state.currentSession) return;
+  if (!state.doc) return;
   if (!silent && isDirty() && !confirm('Discard unsaved changes and reload?')) return;
-  await openSession(state.currentSession);
+  state.textDirty = false;
+  if (state.doc.kind === 'jsonl') await loadJsonlWindow(state.win ? state.win.start : 0);
+  else await loadPlainFile();
   if (!silent) toast('Reloaded', 'ok');
+}
+
+/* ---------------- T3 Code ---------------- */
+// Sessions T3 Code started have a second copy of the chat in T3's database.
+// The server mirrors assistant-text edits into it on save (see syncToT3).
+function renderT3Chip() {
+  const c = $('t3-chip');
+  if (!c) return;
+  c.hidden = !state.t3;
+  if (state.t3) c.title = 'T3 Code also shows this chat. Saving updates the replies it shows too; reopen the chat in T3 to see them.';
+}
+function t3SaveMessage(t3) {
+  if (!t3 || t3.skipped) return 'Saved';
+  if (t3.error) return 'Saved, but T3 Code wasn\'t updated: ' + t3.error;
+  if (!t3.updated) return 'Saved';
+  return `Saved. Updated ${t3.updated} repl${t3.updated === 1 ? 'y' : 'ies'} in T3 Code; reopen the chat there to see ${t3.updated === 1 ? 'it' : 'them'}.`;
 }
 
 /* ---------------- Raw view ---------------- */
 function syncViewToggle() {
-  $('view-structured').classList.toggle('active', state.editorView === 'structured');
-  $('view-raw').classList.toggle('active', state.editorView === 'raw');
-  $('events').hidden = state.editorView !== 'structured';
-  $('raw-view').hidden = state.editorView !== 'raw';
-  $('btn-add').style.display = state.editorView === 'structured' ? '' : 'none';
-  $('event-filter').style.display = state.editorView === 'structured' ? '' : 'none';
+  const v = state.editorView;
+  $('view-structured').classList.toggle('active', v === 'structured');
+  $('view-raw').classList.toggle('active', v === 'raw');
+  $('view-toggle').hidden = v === 'file';
+  $('events').hidden = v !== 'structured';
+  $('raw-view').hidden = v !== 'raw';
+  $('file-view').hidden = v !== 'file';
+  $('btn-add').style.display = v === 'structured' ? '' : 'none';
+  $('event-filter').style.display = v === 'structured' ? '' : 'none';
+  $('event-count').hidden = v === 'file';
+  $('doc-info').hidden = v !== 'file';
+  if (v === 'file') $('pager').hidden = true; else renderPager();
 }
 function switchView(v) {
   if (v === state.editorView) return;
@@ -705,8 +1025,8 @@ function validateRaw() {
 function renderBreadcrumb() {
   const bc = $('breadcrumb');
   bc.innerHTML = '';
-  const root = el('span', 'crumb link', '~/.claude/projects');
-  root.onclick = () => { loadProjects(); showEmpty(); };
+  const root = el('span', 'crumb link', DESKTOP ? `${machineLabel()}:~/.claude/projects` : '~/.claude/projects');
+  root.onclick = () => { if (!confirmDiscard()) return; showEmpty(); loadProjects(); };
   bc.appendChild(root);
   if (state.currentProject) {
     bc.appendChild(el('span', 'sep', '/'));
@@ -715,13 +1035,21 @@ function renderBreadcrumb() {
     pc.onclick = () => openProject(state.currentProject);
     bc.appendChild(pc);
   }
-  if (state.currentSession) {
+  if (state.doc) {
+    const rel = state.doc.rel.slice();
+    if (state.currentSession) rel[0] = rel[0].replace(state.currentSession.id, state.currentSession.id.slice(0, 8) + '…');
     bc.appendChild(el('span', 'sep', '/'));
-    bc.appendChild(el('span', 'crumb mono', state.currentSession.id.slice(0, 8) + '…'));
+    const c = el('span', 'crumb mono', rel.join('/'));
+    c.title = state.doc.rel.join('/');
+    bc.appendChild(c);
   }
 }
 function showEmpty() {
   state.currentSession = null;
+  state.doc = null;
+  state.events = [];
+  state.textDirty = false;
+  state._structurallyDirty = false;
   $('editor').hidden = true;
   $('empty-state').hidden = false;
   updateSaveState();
@@ -741,6 +1069,9 @@ function init() {
   $('view-structured').onclick = () => switchView('structured');
   $('view-raw').onclick = () => switchView('raw');
   $('raw-editor').oninput = () => { state._structurallyDirty = true; validateRaw(); };
+  $('pg-prev').onclick = () => pageBy(-1);
+  $('pg-next').onclick = () => pageBy(1);
+  $('btn-delete-file').onclick = deleteCurrentFile;
 
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 's') {
@@ -753,6 +1084,194 @@ function init() {
   });
 
   renderBreadcrumb();
+  if (DESKTOP) initDesktop(); else $('machine-bar').hidden = true;
   loadProjects();
+}
+
+/* ---------------- Desktop: machines + T3 Connect ---------------- */
+state.machines = [];
+function machineLabel(id = state.machine) {
+  const m = state.machines.find((x) => x.id === id);
+  return m ? m.label : (id === 'local' ? 'This computer' : id);
+}
+function initDesktop() {
+  $('machine-bar').hidden = false;
+  $('machine-btn').onclick = () => openMachines();
+  window.lobotomy.onMachines((list) => { state.machines = list; renderMachineBtn(); if (!$('machines-modal').hidden) renderMachines(); });
+  window.lobotomy.machines().then((list) => { state.machines = list; renderMachineBtn(); }).catch(() => {});
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('machines-modal').hidden) closeMachines(); });
+  $('machines-modal').onclick = (e) => { if (e.target === $('machines-modal')) closeMachines(); };
+}
+function renderMachineBtn() {
+  const m = state.machines.find((x) => x.id === state.machine) || { label: machineLabel(), kind: 'local', status: 'ready' };
+  const b = $('machine-btn');
+  b.innerHTML = '';
+  b.appendChild(el('span', 'mdot ' + dotClass(m)));
+  b.appendChild(el('span', 'mname', m.kind === 'local' ? `${m.label} (this computer)` : m.label));
+  b.appendChild(el('span', 'mcaret', '▾'));
+  b.title = m.kind === 'local' ? 'Editing files on this computer' : `Editing files on ${m.label} through T3`;
+  renderBreadcrumb(); // its root label is the machine name, known only once the list loads
+}
+function dotClass(m) {
+  if (m.kind === 'local' || m.status === 'ready') return 'on';
+  if (m.status === 'connecting' || m.status === 'starting helper') return 'busy';
+  if (m.online === false) return 'off';
+  return 'idle';
+}
+function switchMachine(id) {
+  if (id === state.machine) { closeMachines(); return; }
+  if (!confirmDiscard()) return;
+  state.machine = id;
+  state.currentProject = null;
+  state.filter = '';
+  $('side-filter').value = '';
+  showEmpty();
+  renderMachineBtn();
+  renderBreadcrumb();
+  closeMachines();
+  loadProjects();
+}
+async function openMachines() {
+  $('machines-modal').hidden = false;
+  renderMachines();
+  try { state.account = await window.lobotomy.account(); } catch { state.account = { signedIn: false }; }
+  renderMachines();
+  try { state.machines = await window.lobotomy.machines(); } catch (e) { state.machinesError = e.message; }
+  renderMachines();
+}
+function closeMachines() { $('machines-modal').hidden = true; state.signin = null; }
+
+function renderMachines() {
+  const box = $('machines-body');
+  box.innerHTML = '';
+  const acct = state.account;
+
+  // Machine list
+  const list = el('div', 'mlist');
+  for (const m of state.machines) {
+    const row = el('div', 'mrow' + (m.id === state.machine ? ' active' : ''));
+    row.appendChild(el('span', 'mdot ' + dotClass(m)));
+    const txt = el('div', 'mtext');
+    txt.appendChild(el('div', 'mtitle', m.label));
+    const sub = m.kind === 'local' ? 'This computer'
+      : m.status === 'ready' ? 'Connected'
+      : m.status === 'connecting' || m.status === 'starting helper' ? 'Connecting…'
+      : m.online === false ? 'Offline'
+      : m.kind === 'paired' ? 'Paired by link' : 'T3 Connect';
+    txt.appendChild(el('div', 'msub', sub));
+    row.appendChild(txt);
+    if (m.kind !== 'local' && m.status === 'ready') {
+      const d = el('button', 'btn ghost small', 'Disconnect');
+      d.onclick = (e) => { e.stopPropagation(); window.lobotomy.disconnect(m.id); };
+      row.appendChild(d);
+    }
+    if (m.kind === 'paired') {
+      const f = el('button', 'btn ghost small danger', 'Forget');
+      f.onclick = (e) => { e.stopPropagation(); if (m.id === state.machine) switchMachine('local'); window.lobotomy.forget(m.id); };
+      row.appendChild(f);
+    }
+    row.onclick = () => switchMachine(m.id);
+    list.appendChild(row);
+  }
+  box.appendChild(list);
+  if (state.machinesError) box.appendChild(el('div', 'merr', state.machinesError));
+
+  // Account
+  const sec = el('div', 'msection');
+  if (!acct) {
+    sec.appendChild(el('div', 'msub', 'Checking T3 Connect…'));
+  } else if (acct.signedIn) {
+    const r = el('div', 'macct');
+    r.appendChild(el('span', null, 'T3 Connect: '));
+    r.appendChild(el('strong', null, acct.email || 'signed in'));
+    const so = el('button', 'btn ghost small', 'Sign out');
+    so.onclick = async () => {
+      if (state.machines.find((m) => m.id === state.machine && m.kind === 'connect')) switchMachine('local');
+      await window.lobotomy.signOut().catch((e) => toast(e.message, 'err'));
+      state.account = { signedIn: false }; renderMachines();
+    };
+    r.appendChild(so);
+    sec.appendChild(r);
+  } else {
+    sec.appendChild(renderSignIn());
+  }
+  box.appendChild(sec);
+
+  // Pairing link fallback
+  const pair = el('details', 'mpair');
+  pair.appendChild(el('summary', null, 'Or pair one machine with a link'));
+  pair.appendChild(el('p', 'msub', 'Run  t3 pair  on that machine and paste the link it prints.'));
+  const pr = el('div', 'mform');
+  const inp = el('input', 'filter-input'); inp.placeholder = 'https://…/pair#token=…';
+  const go = el('button', 'btn primary', 'Pair');
+  go.onclick = async () => {
+    go.disabled = true;
+    try { state.machines = await window.lobotomy.pair(inp.value); inp.value = ''; toast('Paired', 'ok'); renderMachines(); }
+    catch (e) { toast(e.message, 'err'); }
+    finally { go.disabled = false; }
+  };
+  pr.append(inp, go);
+  pair.appendChild(pr);
+  box.appendChild(pair);
+  box.appendChild(el('p', 'mnote',
+    'Remote machines need T3 Code running and node on the PATH. Lobotomy runs a small helper there in a T3 terminal while you are connected.'));
+}
+
+function renderSignIn() {
+  const s = state.signin || (state.signin = { step: 'email' });
+  const wrap = el('div', 'msignin');
+  wrap.appendChild(el('div', 'mhead', 'Sign in with T3 Connect to reach your other machines'));
+  const formEl = el('form', 'mform');
+  const btn = el('button', 'btn primary');
+  btn.type = 'submit';
+  const err = el('div', 'merr');
+  const busy = async (fn) => {
+    btn.disabled = true; err.textContent = '';
+    try { await fn(); } catch (e) { err.textContent = e.message; }
+    finally { btn.disabled = false; }
+  };
+  if (s.step === 'email') {
+    const inp = el('input', 'filter-input'); inp.type = 'email'; inp.placeholder = 'you@example.com'; inp.required = true;
+    inp.value = s.email || '';
+    btn.textContent = 'Continue';
+    formEl.append(inp, btn);
+    formEl.onsubmit = (e) => { e.preventDefault(); busy(async () => {
+      const r = await window.lobotomy.startSignIn(inp.value.trim());
+      s.email = inp.value.trim(); s.hasPassword = r.hasPassword; s.hasEmailCode = r.hasEmailCode;
+      if (r.hasEmailCode) { await window.lobotomy.sendEmailCode(); s.step = 'code'; }
+      else if (r.hasPassword) s.step = 'password';
+      else throw new Error('This account has no email-code or password sign-in.');
+      renderMachines();
+    }); };
+    setTimeout(() => inp.focus(), 0);
+  } else {
+    const isCode = s.step === 'code';
+    wrap.appendChild(el('div', 'msub', isCode ? `We emailed a code to ${s.email}.` : `Password for ${s.email}`));
+    const inp = el('input', 'filter-input');
+    if (isCode) { inp.inputMode = 'numeric'; inp.autocomplete = 'one-time-code'; inp.placeholder = '123456'; }
+    else { inp.type = 'password'; inp.placeholder = 'Password'; }
+    btn.textContent = 'Sign in';
+    formEl.append(inp, btn);
+    formEl.onsubmit = (e) => { e.preventDefault(); busy(async () => {
+      state.machines = await window.lobotomy.finishSignIn(isCode ? { code: inp.value.trim() } : { password: inp.value });
+      state.account = await window.lobotomy.account();
+      state.signin = null;
+      renderMachines();
+      toast('Signed in', 'ok');
+    }); };
+    const alt = el('div', 'malt');
+    if (isCode && s.hasPassword) { const a = el('button', 'linkbtn', 'Use password instead'); a.type = 'button'; a.onclick = () => { s.step = 'password'; renderMachines(); }; alt.appendChild(a); }
+    if (!isCode && s.hasEmailCode) { const a = el('button', 'linkbtn', 'Email me a code instead'); a.type = 'button'; a.onclick = () => busy(async () => { await window.lobotomy.sendEmailCode(); s.step = 'code'; renderMachines(); }); alt.appendChild(a); }
+    const back = el('button', 'linkbtn', 'Different email'); back.type = 'button'; back.onclick = () => { state.signin = { step: 'email', email: s.email }; renderMachines(); };
+    alt.appendChild(back);
+    wrap.appendChild(formEl);
+    wrap.appendChild(alt);
+    wrap.appendChild(err);
+    setTimeout(() => inp.focus(), 0);
+    return wrap;
+  }
+  wrap.appendChild(formEl);
+  wrap.appendChild(err);
+  return wrap;
 }
 init();
