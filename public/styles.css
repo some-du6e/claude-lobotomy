@@ -563,3 +563,4 @@ body {
 .mpair[open] { display: flex; flex-direction: column; gap: 8px; }
 .mnote { margin: 0; color: var(--text-faint); font-size: 12px; line-height: 1.5; }
 .btn.small { padding: 4px 9px; font-size: 12px; }
+.t3-chip { color: var(--purple); border-color: rgba(180,141,255,.35); cursor: help; }

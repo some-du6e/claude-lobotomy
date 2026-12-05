@@ -21,7 +21,7 @@ const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
 
-const VERSION = 2;
+const VERSION = 3;
 const PROJECTS_ROOT = process.env.LOBOTOMY_PROJECTS_ROOT || path.join(os.homedir(), '.claude', 'projects');
 // V8 caps a single string at ~512 MB, so a bigger body couldn't be decoded anyway.
 const MAX_BODY = 500 * 1024 * 1024;
@@ -305,6 +305,7 @@ async function getJsonl(projectName, rel, query) {
     events.push(parseError ? { index, raw, parsed, parseError } : { index, parsed });
   });
   return json(200, {
+    t3: rel.length === 1 ? t3Status(sessionId) : { available: false },
     project: projectName,
     id: sessionId,
     size: st.size,
@@ -417,7 +418,14 @@ async function saveJsonl(projectName, rel, req) {
     await atomicWrite(file, outText, current.mode);
   }
   const st = await fsp.stat(file);
-  return json(200, { ok: true, mtime: st.mtimeMs, size: st.size });
+  // Only top-level sessions are T3 threads; subagent transcripts aren't.
+  let t3 = null;
+  if (rel.length === 1 && payload.syncT3 !== false) {
+    const objs = Array.isArray(payload.events) ? payload.events
+      : outText.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+    t3 = syncToT3(rel[0].replace(/\.jsonl$/, ''), objs);
+  }
+  return json(200, { ok: true, mtime: st.mtimeMs, size: st.size, t3 });
 }
 
 // --- Generic file API -----------------------------------------------------
@@ -521,6 +529,151 @@ async function deleteFile(file, req) {
   return json(200, { ok: true });
 }
 
+
+// --- T3 Code sync ----------------------------------------------------------
+//
+// T3 Code draws a chat from its own SQLite database (statev2.sqlite), not from
+// Claude's JSONL. After a session save, mirror text edits into it so T3 shows
+// them, while T3 keeps running:
+//   - orchestration_v2_projection_messages / _turn_items: what T3 reads,
+//   - a fresh message.updated / turn-item.updated event per change, appended
+//     to orchestration_events, so T3's replay and its clients' event resume
+//     agree with the rows. (T3 numbers stream versions with MAX()+1 at insert
+//     time, so appending here can't clash with its own writes.)
+// Search stays right on its own: triggers on the messages table reindex.
+//
+// Matching: T3 names an assistant text block `<message.id>:text:<n>`, n
+// counting text blocks across every JSONL entry that shares that message.id.
+// Only assistant text is synced. User prompts in T3 carry extra framing, and
+// tool calls and thinking have their own shapes, so those are left alone.
+// An open chat in T3 updates when it's reopened or the app reloads.
+
+function t3DbPath() {
+  const base = process.env.T3CODE_HOME || path.join(os.homedir(), '.t3');
+  return path.join(base, 'userdata', 'statev2.sqlite');
+}
+
+function openT3Db(readOnly) {
+  let DatabaseSync;
+  try { ({ DatabaseSync } = require('node:sqlite')); } catch { return null; }
+  const file = t3DbPath();
+  if (!fs.existsSync(file)) return null;
+  const db = new DatabaseSync(file, { readOnly });
+  db.exec('PRAGMA busy_timeout = 5000');
+  return db;
+}
+
+// sessionId (the JSONL file name) -> T3 thread id, or null.
+function findT3Thread(db, sessionId) {
+  const row = db.prepare(
+    `SELECT thread_id FROM orchestration_v2_projection_provider_threads
+     WHERE payload_json LIKE ? AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ?
+     LIMIT 1`).get('%' + sessionId + '%', sessionId);
+  return row ? row.thread_id : null;
+}
+
+// Assistant text blocks in JSONL order: Map(nativeId -> text).
+function assistantTexts(objs) {
+  const counts = new Map();
+  const out = new Map();
+  for (const o of objs) {
+    if (!o || o.type !== 'assistant' || o.isSidechain || !o.message || !o.message.id) continue;
+    const content = o.message.content;
+    if (!Array.isArray(content)) continue;
+    for (const b of content) {
+      if (!b || b.type !== 'text') continue;
+      const n = counts.get(o.message.id) || 0;
+      counts.set(o.message.id, n + 1);
+      out.set(`${o.message.id}:text:${n}`, typeof b.text === 'string' ? b.text : '');
+    }
+  }
+  return out;
+}
+
+const encItem = (nativeId) => encodeURIComponent(nativeId);
+
+function t3Status(sessionId) {
+  let db;
+  try { db = openT3Db(true); } catch (e) { return { available: false, reason: e.message }; }
+  if (!db) return { available: false };
+  try {
+    const threadId = findT3Thread(db, sessionId);
+    return { available: true, threadId };
+  } finally { db.close(); }
+}
+
+// Mirror changed assistant text into T3. `objs` is the session as now saved
+// (or the saved window of it). Returns {threadId, updated} or {skipped}.
+function syncToT3(sessionId, objs) {
+  let db;
+  try { db = openT3Db(false); } catch (e) { return { error: 'Could not open T3 Code database: ' + e.message }; }
+  if (!db) return { skipped: 'no T3 Code database here' };
+  try {
+    const threadId = findT3Thread(db, sessionId);
+    if (!threadId) return { skipped: 'not a T3 Code thread' };
+    const texts = assistantTexts(objs);
+    if (!texts.size) return { threadId, updated: 0 };
+    const getMsg = db.prepare(
+      `SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id = ? AND thread_id = ?`);
+    const setMsg = db.prepare(
+      `UPDATE orchestration_v2_projection_messages SET payload_json = ?, search_text = NULL WHERE message_id = ? AND thread_id = ?`);
+    const getItem = db.prepare(
+      `SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ? AND thread_id = ?`);
+    const setItem = db.prepare(
+      `UPDATE orchestration_v2_projection_turn_items SET payload_json = ? WHERE turn_item_id = ? AND thread_id = ?`);
+    const lastEvent = db.prepare(
+      `SELECT metadata_json FROM orchestration_events INDEXED BY idx_orch_events_stream_sequence
+       WHERE aggregate_kind = 'thread' AND stream_id = ? AND event_type = ? AND json_extract(payload_json, '$.id') = ?
+       ORDER BY sequence DESC LIMIT 1`);
+    const addEvent = db.prepare(
+      `INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type,
+         occurred_at, command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json,
+         application_event_version)
+       VALUES (?, 'thread', ?, (SELECT COALESCE(MAX(stream_version) + 1, 0) FROM orchestration_events
+         WHERE aggregate_kind = 'thread' AND stream_id = ?), ?, ?, NULL, NULL, NULL, 'server', ?, ?, 2)`);
+    const now = new Date().toISOString();
+    const event = (type, payload, id) => {
+      const prev = lastEvent.get(threadId, type, id);
+      addEvent.run('event:lobotomy:' + require('crypto').randomUUID(), threadId, threadId, type, now,
+        JSON.stringify(payload), prev ? prev.metadata_json : '{}');
+    };
+    let updated = 0;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const [nativeId, text] of texts) {
+        const msgId = 'message:provider:claudeAgent:native-item:' + encItem(nativeId);
+        const itemId = 'turn-item:provider:claudeAgent:native-item:' + encItem(nativeId);
+        const m = getMsg.get(msgId, threadId);
+        if (m) {
+          const p = JSON.parse(m.payload_json);
+          if (p.text !== text && !p.streaming) {
+            p.text = text; p.updatedAt = now;
+            setMsg.run(JSON.stringify(p), msgId, threadId);
+            event('message.updated', p, msgId);
+            updated++;
+          }
+        }
+        const it = getItem.get(itemId, threadId);
+        if (it) {
+          const p = JSON.parse(it.payload_json);
+          if (p.type === 'assistant_message' && p.text !== text && p.status !== 'running') {
+            p.text = text; p.updatedAt = now;
+            setItem.run(JSON.stringify(p), itemId, threadId);
+            event('turn-item.updated', p, itemId);
+            if (!m) updated++;
+          }
+        }
+      }
+      db.exec('COMMIT');
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw e;
+    }
+    return { threadId, updated };
+  } catch (e) {
+    return { error: 'T3 Code sync failed: ' + e.message };
+  } finally { db.close(); }
+}
 
 // --- Dispatch ---------------------------------------------------------------
 
@@ -627,4 +780,4 @@ function serveStdio(leftover) {
   drain();
 }
 
-module.exports = { dispatch: safeDispatch, serveStdio, PROJECTS_ROOT, VERSION, MAX_BODY, safeJoin, extractText };
+module.exports = { dispatch: safeDispatch, serveStdio, PROJECTS_ROOT, VERSION, MAX_BODY, safeJoin, extractText, syncToT3, assistantTexts };

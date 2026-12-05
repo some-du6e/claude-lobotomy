@@ -150,8 +150,10 @@ async function api(url, opts) {
 function toast(msg, kind = '') {
   const t = el('div', 'toast ' + kind, msg);
   $('toast-wrap').appendChild(t);
-  setTimeout(() => { t.style.opacity = '0'; t.style.transition = 'opacity .3s'; }, 3200);
-  setTimeout(() => t.remove(), 3600);
+  // Long messages (like the T3 Code note after a save) need longer to read.
+  const ms = Math.max(3200, msg.length * 60);
+  setTimeout(() => { t.style.opacity = '0'; t.style.transition = 'opacity .3s'; }, ms);
+  setTimeout(() => t.remove(), ms + 400);
 }
 
 /* ---------------- Projects sidebar ---------------- */
@@ -348,6 +350,8 @@ function renderFileBar() {
 
 async function openDoc(rel, fresh) {
   state.doc = { rel, kind: isJsonl(rel) ? 'jsonl' : null };
+  state.t3 = null;
+  renderT3Chip();
   state.win = null;
   state.textDirty = false;
   state._structurallyDirty = false;
@@ -368,6 +372,8 @@ async function loadJsonlWindow(start, animate) {
     const data = await api(relUrl('/api/jsonl') + (start ? `?start=${start}` : ''));
     state.sessionMeta = { mtime: data.mtime, size: data.size, endsWithNewline: data.endsWithNewline };
     state.win = { start: data.start, end: data.end, total: data.total, windowed: data.windowed };
+    state.t3 = data.t3 && data.t3.threadId ? data.t3 : null;
+    renderT3Chip();
     state.events = data.events.map((ev) => ({
       uid: state.uidSeq++,
       obj: ev.parsed,
@@ -908,7 +914,7 @@ async function doSave(payload, count) {
     }
     state.events.forEach((e) => (e.dirty = false));
     state._structurallyDirty = false;
-    toast('Saved', 'ok');
+    toast(t3SaveMessage(data.t3), data.t3 && data.t3.error ? 'err' : 'ok');
     if (state.editorView === 'raw') await loadJsonlWindow(state.win ? state.win.start : 0);
     else renderEvents();
     updateSaveState();
@@ -930,6 +936,22 @@ async function reloadSession(silent) {
   if (state.doc.kind === 'jsonl') await loadJsonlWindow(state.win ? state.win.start : 0);
   else await loadPlainFile();
   if (!silent) toast('Reloaded', 'ok');
+}
+
+/* ---------------- T3 Code ---------------- */
+// Sessions T3 Code started have a second copy of the chat in T3's database.
+// The server mirrors assistant-text edits into it on save (see syncToT3).
+function renderT3Chip() {
+  const c = $('t3-chip');
+  if (!c) return;
+  c.hidden = !state.t3;
+  if (state.t3) c.title = 'T3 Code also shows this chat. Saving updates the replies it shows too; reopen the chat in T3 to see them.';
+}
+function t3SaveMessage(t3) {
+  if (!t3 || t3.skipped) return 'Saved';
+  if (t3.error) return 'Saved, but T3 Code wasn\'t updated: ' + t3.error;
+  if (!t3.updated) return 'Saved';
+  return `Saved. Updated ${t3.updated} repl${t3.updated === 1 ? 'y' : 'ies'} in T3 Code; reopen the chat there to see ${t3.updated === 1 ? 'it' : 'them'}.`;
 }
 
 /* ---------------- Raw view ---------------- */
