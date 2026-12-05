@@ -24,6 +24,6 @@
     "asar": true,
     "mac": { "target": ["dmg", "zip"], "category": "public.app-category.developer-tools" },
     "win": { "target": ["nsis", "portable"] },
-    "linux": { "target": ["AppImage", "deb"], "category": "Development" }
+    "linux": { "target": ["AppImage", "deb"], "category": "Development", "maintainer": "Claude Lobotomy <noreply@github.com>" }
   }
 }
