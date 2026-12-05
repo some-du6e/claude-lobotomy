@@ -1088,6 +1088,7 @@ function renderMachineBtn() {
   b.appendChild(el('span', 'mname', m.kind === 'local' ? `${m.label} (this computer)` : m.label));
   b.appendChild(el('span', 'mcaret', '▾'));
   b.title = m.kind === 'local' ? 'Editing files on this computer' : `Editing files on ${m.label} through T3`;
+  renderBreadcrumb(); // its root label is the machine name, known only once the list loads
 }
 function dotClass(m) {
   if (m.kind === 'local' || m.status === 'ready') return 'on';
