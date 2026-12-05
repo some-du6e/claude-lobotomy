@@ -1,0 +1,61 @@
+name: Build desktop app
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Syntax check
+        run: |
+          for f in server.js core/lobotomy-core.js electron/*.js; do node -c "$f"; done
+          node -e "new Function(require('fs').readFileSync('public/app.js','utf8'))"
+      - name: Core smoke test
+        run: |
+          mkdir -p "$RUNNER_TEMP/p/demo/s1/subagents"
+          printf '%s\n' '{"type":"user","message":{"role":"user","content":"hi"}}' > "$RUNNER_TEMP/p/demo/s1.jsonl"
+          LOBOTOMY_PROJECTS_ROOT="$RUNNER_TEMP/p" node -e "
+            const c=require('./core/lobotomy-core');
+            (async()=>{
+              const ok=(r,s)=>{if(r.status!==s)throw new Error(r.status+' '+r.body)};
+              ok(await c.dispatch({method:'GET',path:'/api/projects'}),200);
+              const r=await c.dispatch({method:'GET',path:'/api/jsonl/demo/s1.jsonl'}); ok(r,200);
+              const d=JSON.parse(r.body);
+              ok(await c.dispatch({method:'PUT',path:'/api/jsonl/demo/s1.jsonl',body:Buffer.from(JSON.stringify({events:[{type:'x'}],expectedMtime:d.mtime}))}),200);
+              ok(await c.dispatch({method:'PUT',path:'/api/jsonl/demo/s1.jsonl',body:Buffer.from(JSON.stringify({events:[{type:'x'}],expectedMtime:1}))}),409);
+              ok(await c.dispatch({method:'GET',path:'/api/file/demo/..%2F..%2Fetc/passwd'}),400);
+              console.log('core ok');
+            })().catch(e=>{console.error(e);process.exit(1)})"
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm install --no-audit --no-fund
+      - run: npm run dist
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: claude-lobotomy-${{ matrix.os }}
+          path: |
+            dist/*.AppImage
+            dist/*.deb
+            dist/*.dmg
+            dist/*.zip
+            dist/*.exe
+          if-no-files-found: error

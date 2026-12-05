@@ -2,32 +2,45 @@
 
 > Rewrite what Claude Code remembers.
 
-![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A516-339933?style=flat&logo=node.js&logoColor=white)
-![Dependencies](https://img.shields.io/badge/dependencies-0-blue?style=flat)
-![Build](https://img.shields.io/badge/build%20step-none-lightgrey?style=flat)
-
-A **meta-tool for [Claude Code](https://claude.com/claude-code)**: a local web app that lets you browse your
-`~/.claude/projects` folders, open any session (`<UUID>.jsonl`), and edit every
-event in its history — from the text of a single message to raw JSONL — through
-a clean visual editor.
+A **desktop app for [Claude Code](https://claude.com/claude-code)** that lets you
+browse `~/.claude/projects` and edit everything in it: every event of every
+session, plus subagent transcripts, tool results, titles and memory notes. It
+works on this computer, and on any other machine you reach through
+**T3 Connect**.
 
 Claude Code keeps each conversation as a JSONL log of events. Claude Lobotomy
 opens that log and lets you operate on it: fix a prompt, delete a turn, rewrite
 a tool result, splice in a new event. Change the memory, change the mind.
 
-```
-zero dependencies · no build step · runs anywhere Claude Code runs
-```
-
 ## 🚀 Run
 
 ```bash
-node server.js
-# or
+npm install
 npm start
 ```
 
-It starts on <http://localhost:4517> and opens your browser automatically.
+Installers for macOS, Windows and Linux are built by GitHub Actions (the
+**Build desktop app** workflow); grab them from the run's artifacts.
+
+### Other machines (T3 Connect)
+
+Click the machine name at the top left, sign in with your T3 Connect email
+(you get a code by email, or use your password), and pick any machine linked
+to your account. You can also paste a `t3 pair` link to add one machine
+without signing in.
+
+The other machine needs T3 Code running and `node` on its PATH. While you're
+connected, Lobotomy runs a small helper there in a hidden T3 terminal, so
+remote editing has the same limits and safety checks as local editing: no
+1 MB cap, big sessions page, saves refuse to overwrite a file that changed.
+
+### Browser version
+
+No install, this computer only:
+
+```bash
+node server.js            # http://localhost:4517
+```
 
 | Flag / env    | Meaning                          |
 | ------------- | -------------------------------- |
@@ -41,6 +54,8 @@ It starts on <http://localhost:4517> and opens your browser automatically.
 - ✏️ **Edit events** — every event is a card with a colored type badge, a live summary and a timestamp. Expand one to edit it in either of two modes:
   - **Form** (default) — a visual JSON-tree editor. Strings become auto-growing text fields, numbers/booleans/null get typed inputs, nested objects and arrays are collapsible. Rename keys inline, change a value's type, add or remove fields/items. No raw JSON required.
   - **JSON** — the raw event as pretty-printed JSON, with live validation, for surgical edits.
+- 📎 **Edit everything else Claude Code keeps** — each session's subagent transcripts and their `.meta.json`, workflow journals and scripts, saved tool results, custom titles, plus project-level files like `memory/*.md`. JSONL files get the event editor, text and JSON get a text editor, images and PDFs get a preview with replace-by-upload, and you can delete any single file or start a new memory note.
+- 🐘 **Open huge sessions** — files over 24 MB load 1500 events at a time with ‹ › paging, and saving rewrites only the window you edited.
 - 🔀 **Restructure the session** — duplicate, delete, reorder (↑/↓) and add events, filter by type or text, or switch the entire file to a **Raw JSONL** view and edit it as one document.
 - 💾 **Save** (`Ctrl/Cmd+S`) — writes the file atomically (temp file + rename).
 
@@ -51,7 +66,8 @@ sounds. The guard rails:
 
 - **Optimistic locking.** If the file changed on disk since you loaded it, the save is refused (HTTP 409) so you can't clobber a session Claude Code is actively writing. Close the session in Claude Code (or reload here) first.
 - **Local-only by design.** The server binds to `127.0.0.1`, rejects non-loopback `Host` headers (DNS-rebinding guard) and blocks cross-origin non-GET requests (CSRF guard).
-- **Path-traversal protection** on every request — the server only ever touches files inside `~/.claude/projects`.
+- **Path-traversal protection** on every request — it only ever touches files inside `~/.claude/projects`, on every machine.
+- **Remote sign-in stays on your computer.** Your T3 Connect login and keys are stored encrypted by the OS keychain. Lobotomy talks to T3's servers only to find your machines; your files go straight to the machine over T3's own tunnel.
 - **JSON validation** per event and per line — malformed JSONL cannot be saved.
 
 > ⚠️ **There are no backups. Saves are irreversible.** Don't edit a session that

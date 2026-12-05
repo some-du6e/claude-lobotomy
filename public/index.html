@@ -13,6 +13,9 @@
       <span class="logo">✳</span>
       <span class="brand-name">Claude Lobotomy</span>
     </div>
+    <div class="machine-bar" id="machine-bar" hidden>
+      <button class="machine-btn" id="machine-btn" title="Choose a machine"></button>
+    </div>
     <nav class="breadcrumb" id="breadcrumb"></nav>
     <div class="topbar-actions" id="topbar-actions"></div>
   </header>
@@ -36,17 +39,26 @@
       </div>
 
       <div class="editor" id="editor" hidden>
+        <div class="file-bar" id="file-bar"></div>
         <div class="editor-toolbar" id="editor-toolbar">
           <div class="toolbar-left">
             <input class="filter-input wide" id="event-filter" placeholder="Filter events by type or text…" />
             <span class="chip" id="event-count"></span>
+            <div class="pager" id="pager" hidden>
+              <button class="btn ghost" id="pg-prev" title="Previous window">‹</button>
+              <span class="chip" id="pg-label"></span>
+              <button class="btn ghost" id="pg-next" title="Next window">›</button>
+            </div>
+            <span class="chip" id="doc-info" hidden></span>
           </div>
           <div class="toolbar-right">
-            <div class="view-toggle">
+            <div class="view-toggle" id="view-toggle">
               <button data-view="structured" class="active" id="view-structured">Events</button>
               <button data-view="raw" id="view-raw">Raw JSONL</button>
             </div>
             <button class="btn ghost" id="btn-add">+ Event</button>
+            <button class="btn ghost" id="btn-new-file" hidden>+ Memory note</button>
+            <button class="btn ghost danger" id="btn-delete-file" title="Delete this file from disk">Delete file</button>
             <button class="btn ghost" id="btn-reload">Reload</button>
             <button class="btn primary" id="btn-save" disabled>Save</button>
           </div>
@@ -58,9 +70,21 @@
           <textarea class="raw-editor" id="raw-editor" spellcheck="false"></textarea>
           <div class="raw-status" id="raw-status"></div>
         </div>
+
+        <div class="file-view" id="file-view" hidden></div>
       </div>
     </section>
   </main>
+
+  <div class="modal" id="machines-modal" hidden>
+    <div class="modal-card" role="dialog" aria-label="Machines">
+      <div class="modal-head">
+        <h2>Machines</h2>
+        <button class="icon-btn" onclick="closeMachines()" title="Close">✕</button>
+      </div>
+      <div class="modal-body" id="machines-body"></div>
+    </div>
+  </div>
 
   <div class="toast-wrap" id="toast-wrap"></div>
 
