@@ -34,6 +34,13 @@ connected, Lobotomy runs a small helper there in a hidden T3 terminal, so
 remote editing has the same limits and safety checks as local editing: no
 1 MB cap, big sessions page, saves refuse to overwrite a file that changed.
 
+### Finding chats
+
+If T3 Code runs on the machine, the sidebar lists chats the way T3 does: by
+T3 project, with T3's chat titles. Agent and archived chats are hidden unless
+you tick the box at the bottom. **All folders** shows every folder in
+`~/.claude/projects` instead, for chats T3 didn't start and for memory files.
+
 ### Chat view
 
 Sessions open as a chat: your messages on the right, Claude's on the left.

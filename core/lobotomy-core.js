@@ -21,7 +21,7 @@ const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
 
-const VERSION = 5;
+const VERSION = 6;
 const PROJECTS_ROOT = process.env.LOBOTOMY_PROJECTS_ROOT || path.join(os.homedir(), '.claude', 'projects');
 // V8 caps a single string at ~512 MB, so a bigger body couldn't be decoded anyway.
 const MAX_BODY = 500 * 1024 * 1024;
@@ -818,6 +818,77 @@ async function statFile(projectName, rel, query) {
   return json(200, out);
 }
 
+// T3 Code's own view of the chats: its projects, and each Claude thread's
+// title, mapped to the session file it lives in. The sidebar uses this so
+// Lobotomy lists chats the way T3 does instead of by encoded folder name.
+// Small tables only (threads, provider threads, projects): fast even when
+// the database is tens of GB.
+async function sessionIndex() {
+  const idx = new Map(); // sessionId -> { folder, size, mtime }
+  let dirs;
+  try { dirs = await fsp.readdir(PROJECTS_ROOT, { withFileTypes: true }); } catch { return idx; }
+  await Promise.all(dirs.filter((d) => d.isDirectory()).map(async (d) => {
+    let names;
+    try { names = await fsp.readdir(path.join(PROJECTS_ROOT, d.name)); } catch { return; }
+    for (const n of names) if (n.endsWith('.jsonl')) idx.set(n.slice(0, -6), { folder: d.name });
+  }));
+  return idx;
+}
+
+async function listT3() {
+  let db;
+  try { db = openT3Db(true); } catch (e) { return json(200, { available: false, reason: e.message }); }
+  if (!db) return json(200, { available: false });
+  let rows, projects;
+  try {
+    rows = db.prepare(
+      `SELECT t.thread_id, t.title, t.project_id, t.updated_at, t.archived_at,
+              json_extract(t.payload_json, '$.worktreePath') AS worktree,
+              json_extract(t.payload_json, '$.lineage.relationshipToParent') AS rel,
+              json_extract(t.payload_json, '$.createdBy') AS created_by,
+              json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') AS session_id
+       FROM orchestration_v2_projection_threads t
+       JOIN orchestration_v2_projection_provider_threads pt ON pt.thread_id = t.thread_id
+       WHERE pt.driver = 'claudeAgent' AND t.deleted_at IS NULL`).all();
+    projects = db.prepare(
+      `SELECT project_id, title, workspace_root, archived_at FROM projection_projects WHERE deleted_at IS NULL`).all();
+  } catch (e) {
+    return json(200, { available: false, reason: 'Unrecognized T3 Code database: ' + e.message });
+  } finally { db.close(); }
+  const idx = await sessionIndex();
+  const byProject = new Map(projects.map((p) => [p.project_id, {
+    id: p.project_id, title: p.title, root: p.workspace_root, archived: !!p.archived_at, threads: [],
+  }]));
+  const seen = new Set();
+  for (const r of rows) {
+    const where = r.session_id && idx.get(r.session_id);
+    if (!where || seen.has(r.session_id)) continue; // no transcript on disk (yet)
+    seen.add(r.session_id);
+    let proj = byProject.get(r.project_id);
+    if (!proj) {
+      proj = { id: r.project_id, title: 'Other', root: null, archived: false, threads: [] };
+      byProject.set(r.project_id, proj);
+    }
+    proj.threads.push({
+      threadId: r.thread_id,
+      title: r.title || '(untitled)',
+      sessionId: r.session_id,
+      folder: where.folder,
+      cwd: r.worktree || proj.root,
+      updatedAt: Date.parse(r.updated_at) || 0,
+      archived: !!r.archived_at,
+      agent: r.rel === 'subagent' || r.created_by === 'agent',
+    });
+  }
+  const out = [...byProject.values()].filter((p) => p.threads.length);
+  for (const p of out) {
+    p.threads.sort((a, b) => b.updatedAt - a.updatedAt);
+    p.updatedAt = p.threads[0].updatedAt;
+  }
+  out.sort((a, b) => b.updatedAt - a.updatedAt);
+  return json(200, { available: true, projects: out });
+}
+
 // --- Dispatch ---------------------------------------------------------------
 
 async function dispatch(req) {
@@ -826,7 +897,8 @@ async function dispatch(req) {
   const query = req.query || new URLSearchParams();
   if (seg[0] !== 'api') return fail(404, 'Unknown route');
   if (seg.length === 2 && seg[1] === 'info' && m === 'GET')
-    return json(200, { version: VERSION, root: PROJECTS_ROOT, host: os.hostname(), platform: process.platform });
+    return json(200, { version: VERSION, root: PROJECTS_ROOT, host: os.hostname().replace(/\.local$/, ''), platform: process.platform });
+  if (seg.length === 2 && seg[1] === 't3' && m === 'GET') return listT3();
   if (seg.length === 2 && seg[1] === 'projects' && m === 'GET') return listProjects();
   if (seg.length === 4 && seg[1] === 'projects' && seg[3] === 'sessions' && m === 'GET') return listSessions(seg[2]);
   // /api/sessions/:name/:id is the original route; it's /api/jsonl for <id>.jsonl.

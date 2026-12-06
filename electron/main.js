@@ -94,7 +94,7 @@ function remoteFor(id) {
 }
 
 async function refreshMachines() {
-  machines.set('local', machines.get('local') || { id: 'local', label: require('os').hostname(), kind: 'local', status: 'ready', online: true });
+  machines.set('local', machines.get('local') || { id: 'local', label: require('os').hostname().replace(/\.local$/, ''), kind: 'local', status: 'ready', online: true });
   const paired = store.get('paired') || {};
   for (const [id, label] of Object.entries(paired)) {
     if (!machines.has(id)) machines.set(id, { id, label, kind: 'paired', status: 'idle', online: null });

@@ -163,9 +163,102 @@ function cleanPrompt(p) {
   return (p || '').replace(/^\[T3 Code:[^\]]*\]\s*/, '').trim();
 }
 
+/* ---------------- T3 Code sidebar ---------------- */
+// When T3 Code runs on the machine, the sidebar lists chats the way T3 does:
+// its projects, its thread titles. "All folders" is the raw view of
+// ~/.claude/projects for everything else (plain Claude Code chats, memory).
+async function loadHome() {
+  if (prefGet('home', 't3') === 'folders') return loadProjects();
+  state.view = 't3';
+  $('side-back').hidden = true;
+  $('sidebar-title').textContent = 'Chats';
+  $('sidebar-list').innerHTML = `<div class="loading">${state.machine === 'local' ? 'Loading…' : 'Connecting to ' + machineLabel() + '…'}</div>`;
+  const forMachine = state.machine;
+  try {
+    const data = await api(A('/api/t3'));
+    if (forMachine !== state.machine) return;
+    if (!data.available) return loadProjects(true);
+    state.t3home = data.projects;
+    renderT3Home();
+    playEnter($('sidebar-list'));
+  } catch {
+    if (forMachine === state.machine) loadProjects(true); // older helper without /api/t3
+  }
+}
+function homeSwitch(active, noT3) {
+  const tabs = el('div', 'side-tabs');
+  if (noT3) return tabs;
+  for (const [k, label] of [['t3', 'T3 Code'], ['folders', 'All folders']]) {
+    const t = el('button', 'side-tab' + (active === k ? ' active' : ''), label);
+    t.onclick = () => { if (active === k) return; prefSet('home', k); state.filter = ''; $('side-filter').value = ''; loadHome(); };
+    tabs.appendChild(t);
+  }
+  return tabs;
+}
+function renderT3Home() {
+  const list = $('sidebar-list');
+  const scroll = list.scrollTop;
+  list.innerHTML = '';
+  list.appendChild(homeSwitch('t3'));
+  const f = state.filter.toLowerCase();
+  const showAgents = prefGet('t3.agents', '0') === '1';
+  const open = JSON.parse(prefGet('t3.open', '{}'));
+  let any = false;
+  for (const p of state.t3home) {
+    const threads = p.threads.filter((t) => (showAgents || (!t.agent && !t.archived)) &&
+      (!f || t.title.toLowerCase().includes(f) || p.title.toLowerCase().includes(f)));
+    if (!threads.length) continue;
+    any = true;
+    const isOpen = f || open[p.id] !== false;
+    const head = el('button', 'tp-head');
+    head.appendChild(el('span', 'tp-caret', isOpen ? '▾' : '▸'));
+    head.appendChild(el('span', 'tp-title', p.title));
+    head.appendChild(el('span', 'tp-count', String(threads.length)));
+    if (p.root) head.title = p.root;
+    head.onclick = () => { open[p.id] = !isOpen; prefSet('t3.open', JSON.stringify(open)); renderT3Home(); };
+    list.appendChild(head);
+    if (!isOpen) continue;
+    const max = f ? Infinity : (state.t3more && state.t3more[p.id]) ? Infinity : 8;
+    for (const t of threads.slice(0, max)) {
+      const item = el('div', 'tp-thread' + (state.currentSession && state.currentSession.id === t.sessionId ? ' active' : ''));
+      item.appendChild(el('span', 'tp-name', t.title));
+      if (t.agent) item.appendChild(el('span', 'tp-tag', 'agent'));
+      else if (t.archived) item.appendChild(el('span', 'tp-tag', 'archived'));
+      item.appendChild(el('span', 'tp-ago', fmtAgo(t.updatedAt)));
+      item.title = t.cwd || '';
+      item.onclick = () => openThread(p, t);
+      list.appendChild(item);
+    }
+    if (threads.length > max) {
+      const more = el('button', 'tp-more', `Show ${threads.length - max} more`);
+      more.onclick = () => { state.t3more = { ...(state.t3more || {}), [p.id]: true }; renderT3Home(); };
+      list.appendChild(more);
+    }
+  }
+  if (!any) list.appendChild(el('div', 'loading', f ? 'No chats match.' : 'No T3 chats here yet.'));
+  const tog = el('label', 'tp-toggle');
+  const cb = el('input'); cb.type = 'checkbox'; cb.checked = showAgents;
+  cb.onchange = () => { prefSet('t3.agents', cb.checked ? '1' : '0'); renderT3Home(); };
+  tog.append(cb, document.createTextNode(' Show agent and archived chats'));
+  list.appendChild(tog);
+  list.scrollTop = scroll;
+}
+async function openThread(p, t) {
+  if (!confirmDiscard()) return;
+  state.currentProject = { name: t.folder, displayPath: p.title, t3: true };
+  state.sessions = [];
+  state.currentSession = { id: t.sessionId, title: t.title, threadId: t.threadId };
+  renderT3Home();
+  await refreshFiles();
+  const me = state.files.find((x) => x.path === t.sessionId + '.jsonl');
+  if (me) state.currentSession.size = me.size;
+  await openDoc([t.sessionId + '.jsonl'], true);
+}
+
 /* ---------------- Projects sidebar ---------------- */
-async function loadProjects() {
+async function loadProjects(noT3) {
   state.view = 'projects';
+  state.noT3 = !!noT3;
   $('side-back').hidden = true;
   $('sidebar-title').textContent = 'Projects';
   $('sidebar-list').innerHTML = `<div class="loading">${state.machine === 'local' ? 'Loading…' : 'Connecting to ' + machineLabel() + '…'}</div>`;
@@ -186,10 +279,11 @@ async function loadProjects() {
 function renderProjects() {
   const list = $('sidebar-list');
   list.innerHTML = '';
+  list.appendChild(homeSwitch('folders', state.noT3));
   const f = state.filter.toLowerCase();
   const items = state.projects.filter((p) =>
     !f || p.name.toLowerCase().includes(f) || p.displayPath.toLowerCase().includes(f));
-  if (!items.length) { list.innerHTML = '<div class="loading">No projects match.</div>'; return; }
+  if (!items.length) { list.appendChild(el('div', 'loading', 'No projects match.')); return; }
   for (const p of items) {
     const item = el('div', 'side-item');
     if (state.currentProject && state.currentProject.name === p.name) item.classList.add('active');
@@ -249,6 +343,7 @@ function sessionFiles(id) {
   return state.files.filter((f) => f.path.startsWith(id + '/'));
 }
 function renderSessions() {
+  if (state.view === 't3') return renderT3Home();
   const list = $('sidebar-list');
   list.innerHTML = '';
   const tabs = el('div', 'side-tabs');
@@ -558,7 +653,8 @@ async function deleteCurrentFile() {
   toast('Deleted ' + name, 'ok');
   const wasTranscript = state.currentSession && name === state.currentSession.id + '.jsonl';
   state.textDirty = false; state._structurallyDirty = false; state.events = [];
-  if (wasTranscript || !state.currentSession) { await openProject(state.currentProject); showEmpty(); }
+  if (wasTranscript && state.currentProject.t3) { state.currentProject = null; showEmpty(); renderBreadcrumb(); loadHome(); }
+  else if (wasTranscript || !state.currentSession) { await openProject(state.currentProject); showEmpty(); }
   else { await refreshFiles(); openDoc([state.currentSession.id + '.jsonl']); }
 }
 
@@ -1397,14 +1493,15 @@ function validateRaw() {
 function renderBreadcrumb() {
   const bc = $('breadcrumb');
   bc.innerHTML = '';
-  const root = el('span', 'crumb link', DESKTOP ? `${machineLabel()}:~/.claude/projects` : '~/.claude/projects');
-  root.onclick = () => { if (!confirmDiscard()) return; showEmpty(); loadProjects(); };
+  const root = el('span', 'crumb link', DESKTOP ? machineLabel() : 'Claude Lobotomy');
+  root.title = '~/.claude/projects';
+  root.onclick = () => { if (!confirmDiscard()) return; state.currentProject = null; showEmpty(); renderBreadcrumb(); loadHome(); };
   bc.appendChild(root);
   if (state.currentProject) {
     bc.appendChild(el('span', 'sep', '/'));
     const pc = el('span', 'crumb link', state.currentProject.displayPath);
     pc.title = state.currentProject.name;
-    pc.onclick = () => openProject(state.currentProject);
+    pc.onclick = () => (state.currentProject.t3 ? loadHome() : openProject(state.currentProject));
     bc.appendChild(pc);
   }
   if (state.doc) {
@@ -1431,10 +1528,11 @@ function showEmpty() {
 
 /* ---------------- Wire up ---------------- */
 function init() {
-  $('side-back').onclick = () => { state.filter = ''; $('side-filter').value = ''; loadProjects(); };
+  $('side-back').onclick = () => { state.filter = ''; $('side-filter').value = ''; loadHome(); };
   $('side-filter').oninput = (e) => {
     state.filter = e.target.value;
-    if (state.view === 'projects') renderProjects(); else renderSessions();
+    if (state.view === 't3') renderT3Home();
+    else if (state.view === 'projects') renderProjects(); else renderSessions();
   };
   $('event-filter').oninput = (e) => { state.filter2 = e.target.value; renderView(); };
   $('btn-save').onclick = save;
@@ -1467,7 +1565,7 @@ function init() {
 
   renderBreadcrumb();
   if (DESKTOP) initDesktop(); else $('machine-bar').hidden = true;
-  loadProjects();
+  loadHome();
   // Remote machines answer through a T3 terminal, so they're asked less often.
   let lastPoll = 0;
   setInterval(() => {
@@ -1520,7 +1618,7 @@ function switchMachine(id) {
   renderMachineBtn();
   renderBreadcrumb();
   closeMachines();
-  loadProjects();
+  loadHome();
 }
 async function openMachines() {
   $('machines-modal').hidden = false;
