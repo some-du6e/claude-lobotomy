@@ -243,7 +243,9 @@ function createWindow() {
     // and quit again once the window is allowed to close.
     const wasQuitting = quitting;
     quitting = false;
-    const done = () => { win._forceClose = true; win.close(); if (wasQuitting) app.quit(); };
+    // destroy(), not close(): close() runs the page's beforeunload guard,
+    // which in Electron silently cancels the close we were just told to do.
+    const done = () => { win._forceClose = true; win.destroy(); if (wasQuitting) app.quit(); };
     win.webContents.executeJavaScript('typeof isDirty==="function"&&isDirty()').then((dirty) => {
       if (!dirty || require('electron').dialog.showMessageBoxSync(win, {
         type: 'warning', buttons: ['Discard', 'Cancel'], defaultId: 1, cancelId: 1,
