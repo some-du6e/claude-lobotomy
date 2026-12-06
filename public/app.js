@@ -3,7 +3,8 @@
 /* ---------------- State ---------------- */
 const state = {
   view: 'projects',        // 'projects' | 'sessions'
-  editorView: 'structured',// 'structured' | 'raw'
+  editorView: 'structured',// 'chat' | 'structured' | 'raw' | 'file'
+  detail: { chat: 1, structured: 4 }, // detail slider, per view (see DETAIL_LEVELS)
   projects: [],
   sessions: [],
   currentProject: null,    // { name, displayPath }
@@ -365,9 +366,10 @@ async function openDoc(rel, fresh) {
 }
 
 async function loadJsonlWindow(start, animate) {
-  state.editorView = 'structured';
+  const keep = state.doc && state.doc._loaded && (state.editorView === 'chat' || state.editorView === 'structured');
+  if (!keep) state.editorView = 'structured';
   syncViewToggle();
-  $('events').innerHTML = '<div class="loading">Loading events…</div>';
+  if (state.editorView === 'structured') $('events').innerHTML = '<div class="loading">Loading events…</div>';
   try {
     const data = await api(relUrl('/api/jsonl') + (start ? `?start=${start}` : ''));
     state.sessionMeta = { mtime: data.mtime, size: data.size, endsWithNewline: data.endsWithNewline };
@@ -384,9 +386,17 @@ async function loadJsonlWindow(start, animate) {
       editMode: 'form',
     }));
     state._structurallyDirty = false;
+    // First load of a file: open it as a chat if it has any messages and
+    // that's the view used last.
+    if (!keep) {
+      const hasChat = state.events.some((e) => chatLevel(e.obj) === 0);
+      state.editorView = hasChat && prefGet('view', 'chat') === 'chat' ? 'chat' : 'structured';
+      state.doc._loaded = true;
+      syncViewToggle();
+    }
     renderPager();
-    renderEvents();
-    if (animate) playEnter($('events'));
+    renderView();
+    if (animate) playEnter($(state.editorView === 'chat' ? 'chat' : 'events'));
     updateSaveState();
   } catch (e) {
     $('events').innerHTML = '';
@@ -514,8 +524,10 @@ function renderEvents() {
   const wrap = $('events');
   wrap.innerHTML = '';
   const f = state.filter2 ? state.filter2.toLowerCase() : '';
+  const max = state.detail.structured;
   let shown = 0;
   state.events.forEach((ev, i) => {
+    if (max < 4 && !ev.dirty && !ev.error && chatLevel(ev.obj) > max) return;
     const type = ev.obj ? (ev.obj.type || '?') : '⚠ invalid';
     const role = ev.obj && ev.obj.message ? ev.obj.message.role : '';
     const summary = ev.obj ? summarize(ev.obj) : ev.error;
@@ -526,10 +538,10 @@ function renderEvents() {
     shown++;
     wrap.appendChild(renderEvent(ev, i, type, role, summary));
   });
-  $('event-count').textContent = f
+  $('event-count').textContent = shown !== state.events.length
     ? `${shown} / ${state.events.length} events`
     : `${state.events.length} events`;
-  if (!shown) wrap.innerHTML = '<div class="loading">No events match the filter.</div>';
+  if (!shown) wrap.innerHTML = `<div class="loading">${f ? 'No events match the filter.' : 'Nothing at this detail level. Drag the slider right.'}</div>`;
 }
 
 function renderEvent(ev, i, type, role, summary) {
@@ -916,7 +928,7 @@ async function doSave(payload, count) {
     state._structurallyDirty = false;
     toast(t3SaveMessage(data.t3), data.t3 && data.t3.error ? 'err' : 'ok');
     if (state.editorView === 'raw') await loadJsonlWindow(state.win ? state.win.start : 0);
-    else renderEvents();
+    else renderView();
     updateSaveState();
     refreshFiles().then(renderFileBar);
   } catch (e) {
@@ -950,27 +962,251 @@ function renderT3Chip() {
 function t3SaveMessage(t3) {
   if (!t3 || t3.skipped) return 'Saved';
   if (t3.error) return 'Saved, but T3 Code wasn\'t updated: ' + t3.error;
-  if (!t3.updated) return 'Saved';
-  return `Saved. Updated ${t3.updated} repl${t3.updated === 1 ? 'y' : 'ies'} in T3 Code; reopen the chat there to see ${t3.updated === 1 ? 'it' : 'them'}.`;
+  const parts = ['Saved.'];
+  if (t3.updated) parts.push(`Updated ${t3.updated} repl${t3.updated === 1 ? 'y' : 'ies'} in T3 Code; reopen the chat there to see ${t3.updated === 1 ? 'it' : 'them'}.`);
+  if (t3.claude === 'restarted') parts.push('Restarted Claude for this chat, so its next answer sees your edits.');
+  else if (t3.claude === 'busy') parts.push('Claude is mid-reply in T3, so it won\'t see these edits until its process restarts. Save again once it\'s done.');
+  return parts.join(' ');
+}
+
+/* ---------------- Chat view ---------------- */
+// The session as a conversation. The detail slider picks how much of it to
+// show; every message, tool call and result is edited in place, straight
+// into the event's object, and saved with the rest.
+const DETAIL_LEVELS = ['Messages', '+ Tools', '+ Thinking', '+ System', 'Everything'];
+const QUIET_TYPES = new Set(['system', 'attachment', 'summary', 'custom-title', 'ai-title', 'agent-name',
+  'mode', 'permission-mode', 'pr-link', 'last-prompt']);
+
+function prefGet(k, d) { try { const v = localStorage.getItem('lob.' + k); return v == null ? d : v; } catch { return d; } }
+function prefSet(k, v) { try { localStorage.setItem('lob.' + k, String(v)); } catch { /* private window */ } }
+
+function blocksOf(obj) {
+  const c = obj && obj.message && obj.message.content;
+  if (typeof c === 'string') return [{ type: 'text', text: c, _string: true }];
+  return Array.isArray(c) ? c : [];
+}
+// The lowest detail level at which an event shows up in the chat.
+function blockLevel(b) {
+  if (!b) return 4;
+  if (b.type === 'text') return 0;
+  if (b.type === 'tool_use' || b.type === 'tool_result' || b.type === 'image' || b.type === 'document') return 1;
+  if (b.type === 'thinking' || b.type === 'redacted_thinking') return 2;
+  return 3;
+}
+function chatLevel(obj) {
+  if (!obj || typeof obj !== 'object') return 4;
+  if ((obj.type === 'user' || obj.type === 'assistant') && obj.message) {
+    if (obj.isMeta || obj.isCompactSummary) return 3;
+    const bs = blocksOf(obj);
+    if (!bs.length) return 3;
+    return Math.min(...bs.map(blockLevel));
+  }
+  return QUIET_TYPES.has(obj.type) ? 3 : 4;
+}
+function syncDetail() {
+  const v = state.editorView === 'chat' ? 'chat' : 'structured';
+  $('detail').value = state.detail[v];
+  $('detail-label').textContent = DETAIL_LEVELS[state.detail[v]];
+}
+function renderView() {
+  if (state.editorView === 'chat') renderChat();
+  else if (state.editorView === 'structured') renderEvents();
+}
+
+function markEventDirty(ev) {
+  ev.dirty = true;
+  try { ev.text = JSON.stringify(ev.obj, null, 2); } catch { /* keep */ }
+  ev._built = false; // rebuild its Events-view editor next time
+  updateSaveState();
+}
+
+// Click-to-edit text. get() reads the current value; set(v) writes it back.
+function editableText(cls, get, set, ev) {
+  const box = el('div', 'ce ' + cls);
+  const show = () => {
+    box.innerHTML = '';
+    const v = get();
+    box.appendChild(el('div', 'ce-text', v === '' ? '(empty)' : v));
+    box.classList.toggle('empty', v === '');
+  };
+  show();
+  box.title = 'Click to edit';
+  box.onclick = () => {
+    if (box.querySelector('textarea')) return;
+    const ta = el('textarea', 'ce-input');
+    ta.value = get(); ta.spellcheck = false;
+    box.innerHTML = '';
+    box.appendChild(ta);
+    autosize(ta);
+    ta.focus();
+    ta.oninput = () => {
+      autosize(ta);
+      const ok = set(ta.value) !== false;
+      box.classList.toggle('bad', !ok);
+      if (ok) { markEventDirty(ev); box.classList.add('dirty'); }
+    };
+    ta.onkeydown = (e) => { if (e.key === 'Escape') ta.blur(); else handleTab(e, ta); };
+    ta.onblur = () => { if (!box.classList.contains('bad')) show(); };
+  };
+  if (ev.dirty) box.classList.add('dirty');
+  return box;
+}
+
+function blockSetter(ev, b) {
+  return (v) => {
+    b.text = v;
+    if (b._string) ev.obj.message.content = v;
+  };
+}
+
+function toolSummary(b) {
+  const i = b.input || {};
+  const pick = i.command || i.file_path || i.path || i.pattern || i.url || i.query || i.description || i.prompt || '';
+  return String(pick).replace(/\s+/g, ' ').slice(0, 160);
+}
+function resultText(b) {
+  const c = b.content;
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c)) return c.map((x) => (x && x.type === 'text' ? x.text : x && x.type ? `[${x.type}]` : '')).join('\n');
+  return '';
+}
+
+function renderChat() {
+  const wrap = $('chat');
+  const scroll = wrap.scrollTop;
+  wrap.innerHTML = '';
+  const max = state.detail.chat;
+  const f = state.filter2 ? state.filter2.toLowerCase() : '';
+  const col = el('div', 'chat-col');
+  let shown = 0;
+  state.events.forEach((ev, i) => {
+    const o = ev.obj;
+    const lvl = chatLevel(o);
+    if (lvl > max) return;
+    if (f && !(ev.text || '').toLowerCase().includes(f)) return;
+    const idx = (state.win ? state.win.start : 0) + i;
+    if (!o || !((o.type === 'user' || o.type === 'assistant') && o.message) || lvl >= 3) {
+      if (lvl > max) return;
+      col.appendChild(chatMeta(ev, i, idx));
+      shown++;
+      return;
+    }
+    const role = o.type;
+    for (const b of blocksOf(o)) {
+      if (blockLevel(b) > max) continue;
+      const node = chatBlock(ev, b, role);
+      if (node) { node.dataset.idx = idx; col.appendChild(node); shown++; }
+    }
+  });
+  if (!shown) col.appendChild(el('div', 'loading', f ? 'Nothing in the chat matches.' : 'No messages at this detail level. Drag the slider right.'));
+  wrap.appendChild(col);
+  wrap.scrollTop = scroll;
+  const msgs = state.events.filter((e) => chatLevel(e.obj) === 0).length;
+  $('event-count').textContent = `${msgs} message${msgs === 1 ? '' : 's'} · ${state.events.length} events`;
+}
+
+function chatBlock(ev, b, role) {
+  const side = role === 'user' ? 'me' : 'them';
+  if (b.type === 'text') {
+    const row = el('div', 'msg ' + side + (ev.obj.isSidechain ? ' side' : ''));
+    row.appendChild(editableText('bubble', () => b.text || '', blockSetter(ev, b), ev));
+    const ts = ev.obj.timestamp;
+    if (ts) row.appendChild(el('div', 'msg-time', fmtTime(ts)));
+    return row;
+  }
+  if (b.type === 'thinking') {
+    const d = el('details', 'tool thinking');
+    d.appendChild(el('summary', null, 'Thinking'));
+    d.appendChild(editableText('tool-body', () => b.thinking || '', (v) => { b.thinking = v; }, ev));
+    return d;
+  }
+  if (b.type === 'redacted_thinking') return el('div', 'tool thinking flat', 'Thinking (redacted)');
+  if (b.type === 'tool_use') {
+    const d = el('details', 'tool');
+    const sum = el('summary');
+    sum.appendChild(el('span', 'tool-name', b.name || 'tool'));
+    sum.appendChild(el('span', 'tool-arg', toolSummary(b)));
+    d.appendChild(sum);
+    d.appendChild(editableText('tool-body mono', () => JSON.stringify(b.input ?? {}, null, 2), (v) => {
+      try { b.input = JSON.parse(v); } catch { return false; }
+    }, ev));
+    return d;
+  }
+  if (b.type === 'tool_result') {
+    const d = el('details', 'tool result' + (b.is_error ? ' error' : ''));
+    const text = resultText(b);
+    const sum = el('summary');
+    sum.appendChild(el('span', 'tool-name', b.is_error ? 'error' : 'result'));
+    sum.appendChild(el('span', 'tool-arg', text.replace(/\s+/g, ' ').slice(0, 160) || '(empty)'));
+    d.appendChild(sum);
+    const editable = typeof b.content === 'string' ||
+      (Array.isArray(b.content) && b.content.filter((x) => x && x.type === 'text').length === 1 && b.content.every((x) => x && x.type === 'text'));
+    if (editable) {
+      d.appendChild(editableText('tool-body mono', () => resultText(b), (v) => {
+        if (typeof b.content === 'string') b.content = v; else b.content[0].text = v;
+      }, ev));
+    } else d.appendChild(el('div', 'tool-body mono', text || '(not text; edit it in Events)'));
+    return d;
+  }
+  if (b.type === 'image' || b.type === 'document') return el('div', 'tool flat', b.type === 'image' ? 'Image' : 'Document');
+  return el('div', 'tool flat', `[${b.type}]`);
+}
+
+// A one-line marker for everything that isn't a message. Clicking it opens
+// the event in the Events view.
+function chatMeta(ev, i, idx) {
+  const o = ev.obj;
+  const type = o ? o.type || '?' : 'invalid';
+  const row = el('div', 'meta-line' + (ev.dirty ? ' dirty' : ''));
+  const badge = el('span', 'meta-type', type);
+  badge.style.color = typeStyle(type).fg;
+  row.appendChild(badge);
+  row.appendChild(el('span', 'meta-text', (o ? summarize(o) : ev.error || '').replace(/\s+/g, ' ').slice(0, 200)));
+  row.title = 'Open in the Events view';
+  row.onclick = () => openInEvents(ev);
+  return row;
+}
+function openInEvents(ev) {
+  state.detail.structured = 4;
+  state.filter2 = ''; $('event-filter').value = '';
+  switchView('structured');
+  ev.collapsed = false;
+  renderEvents();
+  if (ev._node) {
+    if (!ev._built) { renderEditor(ev, ev._node); ev._built = true; }
+    ev._node.scrollIntoView({ block: 'center' });
+  }
 }
 
 /* ---------------- Raw view ---------------- */
 function syncViewToggle() {
   const v = state.editorView;
+  $('view-chat').classList.toggle('active', v === 'chat');
   $('view-structured').classList.toggle('active', v === 'structured');
   $('view-raw').classList.toggle('active', v === 'raw');
   $('view-toggle').hidden = v === 'file';
+  $('chat').hidden = v !== 'chat';
+  $('detail-wrap').hidden = v !== 'chat' && v !== 'structured';
+  if (v === 'chat' || v === 'structured') syncDetail();
   $('events').hidden = v !== 'structured';
   $('raw-view').hidden = v !== 'raw';
   $('file-view').hidden = v !== 'file';
   $('btn-add').style.display = v === 'structured' ? '' : 'none';
-  $('event-filter').style.display = v === 'structured' ? '' : 'none';
+  $('event-filter').style.display = v === 'structured' || v === 'chat' ? '' : 'none';
+  $('event-filter').placeholder = v === 'chat' ? 'Search the chat…' : 'Filter events by type or text…';
   $('event-count').hidden = v === 'file';
   $('doc-info').hidden = v !== 'file';
   if (v === 'file') $('pager').hidden = true; else renderPager();
 }
 function switchView(v) {
   if (v === state.editorView) return;
+  if (v !== 'raw') prefSet('view', v);
+  if (v !== 'raw' && state.editorView !== 'raw') {
+    state.editorView = v;
+    syncViewToggle();
+    renderView();
+    return;
+  }
   if (v === 'raw') {
     // Build raw text from current events.
     const lines = state.events.map((e) => {
@@ -988,6 +1224,7 @@ function switchView(v) {
   }
   state.editorView = v;
   syncViewToggle();
+  if (v !== 'raw') renderView();
 }
 function parseRawIntoEvents() {
   const lines = $('raw-editor').value.split('\n');
@@ -1003,7 +1240,6 @@ function parseRawIntoEvents() {
   }
   state.events = evs;
   state._structurallyDirty = true;
-  renderEvents();
   return true;
 }
 function validateRaw() {
@@ -1062,11 +1298,20 @@ function init() {
     state.filter = e.target.value;
     if (state.view === 'projects') renderProjects(); else renderSessions();
   };
-  $('event-filter').oninput = (e) => { state.filter2 = e.target.value; renderEvents(); };
+  $('event-filter').oninput = (e) => { state.filter2 = e.target.value; renderView(); };
   $('btn-save').onclick = save;
   $('btn-reload').onclick = () => reloadSession(false);
   $('btn-add').onclick = addEvent;
+  $('view-chat').onclick = () => switchView('chat');
   $('view-structured').onclick = () => switchView('structured');
+  state.detail.chat = Number(prefGet('detail.chat', 1));
+  $('detail').oninput = (e) => {
+    const v = state.editorView === 'chat' ? 'chat' : 'structured';
+    state.detail[v] = Number(e.target.value);
+    prefSet('detail.' + v, state.detail[v]);
+    syncDetail();
+    renderView();
+  };
   $('view-raw').onclick = () => switchView('raw');
   $('raw-editor').oninput = () => { state._structurallyDirty = true; validateRaw(); };
   $('pg-prev').onclick = () => pageBy(-1);

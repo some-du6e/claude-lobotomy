@@ -21,7 +21,7 @@ const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
 
-const VERSION = 3;
+const VERSION = 4;
 const PROJECTS_ROOT = process.env.LOBOTOMY_PROJECTS_ROOT || path.join(os.homedir(), '.claude', 'projects');
 // V8 caps a single string at ~512 MB, so a bigger body couldn't be decoded anyway.
 const MAX_BODY = 500 * 1024 * 1024;
@@ -423,7 +423,9 @@ async function saveJsonl(projectName, rel, req) {
   if (rel.length === 1 && payload.syncT3 !== false) {
     const objs = Array.isArray(payload.events) ? payload.events
       : outText.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
-    t3 = syncToT3(rel[0].replace(/\.jsonl$/, ''), objs);
+    const sessionId = rel[0].replace(/\.jsonl$/, '');
+    t3 = syncToT3(sessionId, objs);
+    if (t3 && t3.threadId) t3.claude = restartT3Claude(sessionId, t3.threadId);
   }
   return json(200, { ok: true, mtime: st.mtimeMs, size: st.size, t3 });
 }
@@ -673,6 +675,54 @@ function syncToT3(sessionId, objs) {
   } catch (e) {
     return { error: 'T3 Code sync failed: ' + e.message };
   } finally { db.close(); }
+}
+
+// T3 keeps one Claude CLI process per chat, and that process holds the
+// conversation in memory: it reads the JSONL once, at start. So after a save
+// we stop that chat's process when it's idle, and T3 starts a fresh one
+// (with --resume) on the next message, which reads the edited file. Tested
+// against T3 Code 0.1.x: an idle process exiting is treated as a normal stop.
+const LIVE_RUN = new Set(['queued', 'preparing', 'starting', 'running', 'waiting']);
+
+function threadBusy(db, threadId) {
+  const row = db.prepare(
+    `SELECT 1 FROM orchestration_v2_projection_runs
+     WHERE thread_id = ? AND status IN (${[...LIVE_RUN].map(() => '?').join(',')}) LIMIT 1`)
+    .get(threadId, ...LIVE_RUN);
+  return !!row;
+}
+
+// PIDs of SDK-driven (stream-json) Claude processes for this session. An
+// interactive `claude --resume` in someone's terminal doesn't match.
+function claudeProcesses(sessionId) {
+  if (process.platform === 'win32') return [];
+  let out;
+  try {
+    out = require('child_process').execFileSync('ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+  } catch { return []; }
+  const pids = [];
+  for (const line of out.split('\n')) {
+    const m = line.match(/^\s*(\d+)\s+(.*)$/);
+    if (!m) continue;
+    const cmd = m[2];
+    if (!/(^|\/)claude(\.exe)?\s/.test(cmd) || !cmd.includes('--input-format stream-json')) continue;
+    const ids = [...cmd.matchAll(/--(?:resume|session-id)[= ]([0-9a-f-]{36})/g)].map((x) => x[1]);
+    if (ids.includes(sessionId)) pids.push(Number(m[1]));
+  }
+  return pids.filter((pid) => pid !== process.pid);
+}
+
+// Returns 'restarted' | 'not running' | 'busy' | 'unsupported'.
+function restartT3Claude(sessionId, threadId) {
+  if (process.platform === 'win32') return 'unsupported';
+  let db;
+  try { db = openT3Db(true); } catch { return 'unsupported'; }
+  if (!db) return 'unsupported';
+  try { if (threadBusy(db, threadId)) return 'busy'; } finally { db.close(); }
+  const pids = claudeProcesses(sessionId);
+  if (!pids.length) return 'not running';
+  for (const pid of pids) { try { process.kill(pid, 'SIGTERM'); } catch {} }
+  return 'restarted';
 }
 
 // --- Dispatch ---------------------------------------------------------------

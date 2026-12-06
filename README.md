@@ -34,6 +34,29 @@ connected, Lobotomy runs a small helper there in a hidden T3 terminal, so
 remote editing has the same limits and safety checks as local editing: no
 1 MB cap, big sessions page, saves refuse to overwrite a file that changed.
 
+### Chat view
+
+Sessions open as a chat: your messages on the right, Claude's on the left.
+Click any message to edit it. The slider sets how much you see, from just the
+messages, through tool calls, thinking and system events, to everything. The
+**Events** view has the same slider and edits every field of every line.
+
+### Chats started in T3 Code
+
+T3 Code keeps its own copy of each chat, and its Claude keeps the chat in
+memory. When you save a chat T3 started (it has a purple **T3 thread** chip),
+Lobotomy also:
+
+- updates Claude's replies in T3's database, so T3 shows your edits after you
+  reopen the chat (an open chat doesn't refresh by itself);
+- stops that chat's idle Claude process, so T3 starts a fresh one on your next
+  message and it reads the edited file. If Claude is mid-reply it's left
+  alone; save again when it's done.
+
+Only Claude's reply text is copied into T3's database; edits to your own
+messages, tool calls and thinking still reach Claude through the file. This
+writes to T3's database directly, which T3 doesn't officially support.
+
 ### Browser version
 
 No install, this computer only:

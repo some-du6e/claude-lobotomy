@@ -53,7 +53,12 @@
             <span class="chip t3-chip" id="t3-chip" hidden>T3 thread</span>
           </div>
           <div class="toolbar-right">
+            <label class="detail" id="detail-wrap" title="How much of the session to show">
+              <span class="detail-label" id="detail-label"></span>
+              <input type="range" id="detail" min="0" max="4" step="1" value="0" />
+            </label>
             <div class="view-toggle" id="view-toggle">
+              <button data-view="chat" id="view-chat">Chat</button>
               <button data-view="structured" class="active" id="view-structured">Events</button>
               <button data-view="raw" id="view-raw">Raw JSONL</button>
             </div>
@@ -64,6 +69,8 @@
             <button class="btn primary" id="btn-save" disabled>Save</button>
           </div>
         </div>
+
+        <div class="chat" id="chat" hidden></div>
 
         <div class="events" id="events"></div>
 
