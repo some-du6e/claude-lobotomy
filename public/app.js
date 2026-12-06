@@ -157,6 +157,12 @@ function toast(msg, kind = '') {
   setTimeout(() => t.remove(), ms + 400);
 }
 
+// T3 prefixes prompts sent through its tools with a bracketed note; skip it
+// when using the prompt as a name.
+function cleanPrompt(p) {
+  return (p || '').replace(/^\[T3 Code:[^\]]*\]\s*/, '').trim();
+}
+
 /* ---------------- Projects sidebar ---------------- */
 async function loadProjects() {
   state.view = 'projects';
@@ -188,12 +194,12 @@ function renderProjects() {
     const item = el('div', 'side-item');
     if (state.currentProject && state.currentProject.name === p.name) item.classList.add('active');
     const title = el('div', 'si-title', p.displayPath);
-    const sub = el('div', 'si-sub', p.name);
+    item.title = p.exactPath ? p.name : 'Folder ' + p.name + ' (path guessed from its name)';
     const meta = el('div', 'si-meta');
-    meta.appendChild(el('span', null, `${p.sessions} session${p.sessions === 1 ? '' : 's'}`));
+    meta.appendChild(el('span', null, `${p.sessions} chat${p.sessions === 1 ? '' : 's'}`));
     if (p.memory) meta.appendChild(el('span', null, `· ${p.memory} memory`));
     meta.appendChild(el('span', null, '· ' + fmtAgo(p.lastModified)));
-    item.append(title, sub, meta);
+    item.append(title, meta);
     item.onclick = () => openProject(p);
     list.appendChild(item);
   }
@@ -209,7 +215,7 @@ async function openProject(p) {
   $('side-back').hidden = false;
   $('sidebar-title').textContent = p.displayPath.split('/').filter(Boolean).pop() || p.name;
   $('sidebar-title').title = p.displayPath;
-  $('sidebar-list').innerHTML = '<div class="loading">Loading sessions…</div>';
+  $('sidebar-list').innerHTML = '<div class="loading">Loading chats…</div>';
   renderBreadcrumb();
   try {
     const [data, files] = await Promise.all([
@@ -247,7 +253,7 @@ function renderSessions() {
   list.innerHTML = '';
   const tabs = el('div', 'side-tabs');
   const loose = projectLevelFiles();
-  for (const [k, label] of [['sessions', `Sessions (${state.sessions.length})`], ['files', `Files (${loose.length})`]]) {
+  for (const [k, label] of [['sessions', `Chats (${state.sessions.length})`], ['files', `Other files (${loose.length})`]]) {
     const t = el('button', 'side-tab' + (state.sideTab === k ? ' active' : ''), label);
     t.onclick = () => { state.sideTab = k; renderSessions(); };
     tabs.appendChild(t);
@@ -257,15 +263,16 @@ function renderSessions() {
   if (state.sideTab === 'files') return renderLooseFiles(list, loose, f);
   const items = state.sessions.filter((s) => !f ||
     [s.id, s.firstPrompt, s.title].some((x) => (x || '').toLowerCase().includes(f)));
-  if (!items.length) { list.appendChild(el('div', 'loading', 'No sessions match.')); return; }
+  if (!items.length) { list.appendChild(el('div', 'loading', 'No chats match.')); return; }
   for (const s of items) {
     const item = el('div', 'side-item');
     if (state.currentSession && state.currentSession.id === s.id) item.classList.add('active');
-    item.appendChild(el('div', 'si-title', s.title || s.firstPrompt || '(no prompt)'));
-    if (s.title && s.firstPrompt) item.appendChild(el('div', 'si-prompt', s.firstPrompt));
-    item.appendChild(el('div', 'si-sub', s.id));
+    const prompt = cleanPrompt(s.firstPrompt);
+    item.appendChild(el('div', 'si-title', s.title || prompt || '(no prompt)'));
+    if (s.title && prompt) item.appendChild(el('div', 'si-prompt', prompt));
+    item.title = s.id;
     const meta = el('div', 'si-meta');
-    meta.appendChild(el('span', null, `${s.events} events`));
+    meta.appendChild(el('span', null, `${s.events} lines`));
     meta.appendChild(el('span', null, '· ' + fmtBytes(s.size)));
     if (s.extras) meta.appendChild(el('span', null, `· +${s.extras} files`));
     meta.appendChild(el('span', null, '· ' + fmtAgo(s.mtime)));
@@ -328,14 +335,39 @@ function renderFileBar() {
   const bar = $('file-bar');
   bar.innerHTML = '';
   const s = state.currentSession;
-  if (!s) { bar.hidden = true; return; }
+  if (!s) {
+    // Loose files (memory notes) still get a delete button.
+    bar.hidden = !state.doc;
+    if (state.doc) {
+      bar.appendChild(el('span', 'fb-current mono', state.doc.rel.join('/')));
+      bar.appendChild(el('span', 'spacer'));
+      const del = el('button', 'fb-delete', 'Delete file…');
+      del.onclick = deleteCurrentFile;
+      bar.appendChild(del);
+    }
+    return;
+  }
   bar.hidden = false;
   const files = [{ path: s.id + '.jsonl', size: s.size, label: 'transcript' }, ...sessionFiles(s.id)];
   const cur = state.doc ? state.doc.rel.join('/') : '';
-  const head = el('button', 'fb-toggle', `Session files (${files.length}) ${state.showFiles ? '▴' : '▾'}`);
-  head.onclick = () => { state.showFiles = !state.showFiles; renderFileBar(); };
-  bar.appendChild(head);
-  bar.appendChild(el('span', 'fb-current mono', cur.startsWith(s.id + '/') ? cur.slice(s.id.length + 1) : 'transcript'));
+  const onTranscript = !cur.startsWith(s.id + '/');
+  if (files.length > 1) {
+    const head = el('button', 'fb-toggle', `${files.length - 1} more file${files.length === 2 ? '' : 's'} in this chat ${state.showFiles ? '▴' : '▾'}`);
+    head.title = 'Subagent transcripts, tool output, workflow files…';
+    head.onclick = () => { state.showFiles = !state.showFiles; renderFileBar(); };
+    bar.appendChild(head);
+  }
+  if (!onTranscript) {
+    const back = el('button', 'fb-toggle', '‹ Back to the chat');
+    back.onclick = () => { if (confirmDiscard()) openDoc([s.id + '.jsonl']); };
+    bar.appendChild(back);
+  }
+  bar.appendChild(el('span', 'fb-current mono', onTranscript ? (s.title || s.firstPrompt ? '' : s.id) : cur.slice(s.id.length + 1)));
+  bar.appendChild(el('span', 'spacer'));
+  const del = el('button', 'fb-delete', onTranscript ? 'Delete chat…' : 'Delete file…');
+  del.title = 'Delete this file from disk. There is no undo.';
+  del.onclick = deleteCurrentFile;
+  bar.appendChild(del);
   if (!state.showFiles) return;
   const listEl = el('div', 'fb-list');
   for (const f of files) {
@@ -361,18 +393,21 @@ async function openDoc(rel, fresh) {
   $('editor').hidden = false;
   renderFileBar();
   renderBreadcrumb();
-  if (state.doc.kind === 'jsonl') await loadJsonlWindow(0, fresh);
+  if (state.doc.kind === 'jsonl') await loadJsonlWindow('end', fresh);
   else await loadPlainFile();
 }
 
-async function loadJsonlWindow(start, animate) {
+async function loadJsonlWindow(start, animate, quiet) {
+  const doc = state.doc;
   const keep = state.doc && state.doc._loaded && (state.editorView === 'chat' || state.editorView === 'structured');
   if (!keep) state.editorView = 'structured';
   syncViewToggle();
-  if (state.editorView === 'structured') $('events').innerHTML = '<div class="loading">Loading events…</div>';
+  if (state.editorView === 'structured' && !quiet) $('events').innerHTML = '<div class="loading">Loading events…</div>';
   try {
     const data = await api(relUrl('/api/jsonl') + (start ? `?start=${start}` : ''));
-    state.sessionMeta = { mtime: data.mtime, size: data.size, endsWithNewline: data.endsWithNewline };
+    if (doc !== state.doc) return; // another file was opened meanwhile
+    state.sessionMeta = { mtime: data.mtime, size: data.size, hash: data.hash, endsWithNewline: data.endsWithNewline };
+    state.stale = null; state.staleAt = null;
     state.win = { start: data.start, end: data.end, total: data.total, windowed: data.windowed };
     state.t3 = data.t3 && data.t3.threadId ? data.t3 : null;
     renderT3Chip();
@@ -388,6 +423,7 @@ async function loadJsonlWindow(start, animate) {
     state._structurallyDirty = false;
     // First load of a file: open it as a chat if it has any messages and
     // that's the view used last.
+    const first = !keep && !state.doc._loaded;
     if (!keep) {
       const hasChat = state.events.some((e) => chatLevel(e.obj) === 0);
       state.editorView = hasChat && prefGet('view', 'chat') === 'chat' ? 'chat' : 'structured';
@@ -396,6 +432,9 @@ async function loadJsonlWindow(start, animate) {
     }
     renderPager();
     renderView();
+    // A chat opens at its latest message, like any chat app.
+    if (first && state.editorView === 'chat') $('chat').scrollTop = $('chat').scrollHeight;
+    renderStale();
     if (animate) playEnter($(state.editorView === 'chat' ? 'chat' : 'events'));
     updateSaveState();
   } catch (e) {
@@ -432,6 +471,7 @@ async function loadPlainFile() {
   const kind = res.headers.get('X-Kind');
   state.doc.kind = kind;
   state.sessionMeta = { mtime: Number(res.headers.get('X-Mtime')), size: Number(res.headers.get('X-Size')) };
+  state.stale = null; state.staleAt = null;
   $('doc-info').hidden = false;
   $('doc-info').textContent = `${kind} · ${fmtBytes(state.sessionMeta.size)}`;
   view.innerHTML = '';
@@ -491,12 +531,15 @@ async function putPlain(body) {
     const data = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(data.error || 'HTTP ' + r.status);
     state.sessionMeta.mtime = data.mtime;
+    if (data.size != null) state.sessionMeta.size = data.size;
     state.textDirty = false;
+    state.stale = null; state.staleAt = null;
     toast('Saved', 'ok');
     refreshFiles().then(renderFileBar);
     if (state.doc.kind !== 'text' && state.doc.kind !== 'json') await loadPlainFile();
   } catch (e) {
-    toast(String(e.message).includes('changed on disk') ? 'File changed on disk. Reload before saving.' : 'Save failed: ' + e.message, 'err');
+    if (String(e.message).includes('changed on disk')) { state.stale = 'conflict'; renderStale(); }
+    toast(String(e.message).includes('changed on disk') ? 'Not saved: the file was changed by something else since you opened it.' : 'Save failed: ' + e.message, 'err');
   } finally {
     btn.textContent = 'Save';
     updateSaveState();
@@ -903,12 +946,18 @@ async function save() {
   if (state.editorView === 'raw') return saveRaw();
   if (hasErrors()) { toast('Some events are invalid JSON.', 'err'); return; }
   const events = state.events.map((e) => e.obj);
-  await doSave({ events, expectedMtime: state.sessionMeta.mtime, ...rangePart() }, events.length);
+  await doSave({ events, expectedMtime: state.sessionMeta.mtime, base: baseOf(), ...rangePart() }, events.length);
 }
 async function saveRaw() {
   const raw = $('raw-editor').value;
   const count = raw.split('\n').filter((l) => l.trim()).length;
-  await doSave({ raw, expectedMtime: state.sessionMeta.mtime, ...rangePart() }, count);
+  await doSave({ raw, expectedMtime: state.sessionMeta.mtime, base: baseOf(), ...rangePart() }, count);
+}
+// What the page loaded, so the server can tell "Claude added lines since"
+// (safe to merge) from "someone rewrote the file" (refuse).
+function baseOf() {
+  const m = state.sessionMeta;
+  return m && m.hash ? { size: m.size, hash: m.hash } : undefined;
 }
 async function doSave(payload, count) {
   const btn = $('btn-save');
@@ -918,6 +967,17 @@ async function doSave(payload, count) {
       { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     state.sessionMeta.mtime = data.mtime;
     state.sessionMeta.size = data.size;
+    state.sessionMeta.hash = data.hash;
+    state.stale = null; state.staleAt = null;
+    if (data.merged) {
+      // New lines from Claude were kept after the edits; show them.
+      state.events.forEach((e) => (e.dirty = false));
+      state._structurallyDirty = false;
+      toast(t3SaveMessage(data.t3, data.merged), data.t3 && data.t3.error ? 'err' : 'ok');
+      await loadJsonlWindow(state.win ? state.win.start : 0);
+      refreshFiles().then(renderFileBar);
+      return;
+    }
     if (state.win) {
       const delta = count - (state.win.end - state.win.start);
       state.win.end = state.win.start + count;
@@ -933,7 +993,9 @@ async function doSave(payload, count) {
     refreshFiles().then(renderFileBar);
   } catch (e) {
     if (String(e.message).includes('changed on disk')) {
-      toast('File changed on disk. Reload before saving.', 'err');
+      state.stale = 'conflict';
+      renderStale();
+      toast('Not saved: the file was changed by something else since you opened it.', 'err');
     } else toast('Save failed: ' + e.message, 'err');
   } finally {
     btn.textContent = 'Save';
@@ -957,16 +1019,90 @@ function renderT3Chip() {
   const c = $('t3-chip');
   if (!c) return;
   c.hidden = !state.t3;
-  if (state.t3) c.title = 'T3 Code also shows this chat. Saving updates the replies it shows too; reopen the chat in T3 to see them.';
+  if (state.t3) c.title = 'T3 Code started this chat. Saving also updates the replies T3 shows, and restarts its Claude so it reads your edits.';
 }
-function t3SaveMessage(t3) {
-  if (!t3 || t3.skipped) return 'Saved';
-  if (t3.error) return 'Saved, but T3 Code wasn\'t updated: ' + t3.error;
+function t3SaveMessage(t3, merged) {
   const parts = ['Saved.'];
+  if (merged > 0) parts.push(`Kept ${merged} new line${merged === 1 ? '' : 's'} that arrived while you were editing.`);
+  if (!t3 || t3.skipped) return parts.join(' ');
+  if (t3.error) return parts.join(' ') + ' T3 Code wasn\'t updated: ' + t3.error;
   if (t3.updated) parts.push(`Updated ${t3.updated} repl${t3.updated === 1 ? 'y' : 'ies'} in T3 Code; reopen the chat there to see ${t3.updated === 1 ? 'it' : 'them'}.`);
   if (t3.claude === 'restarted') parts.push('Restarted Claude for this chat, so its next answer sees your edits.');
   else if (t3.claude === 'busy') parts.push('Claude is mid-reply in T3, so it won\'t see these edits until its process restarts. Save again once it\'s done.');
   return parts.join(' ');
+}
+
+/* ---------------- Live refresh ---------------- */
+// Every couple of seconds, check whether the open file changed on disk
+// (Claude replying, another editor). With no unsaved edits it reloads in
+// place, keeping the scroll position. With edits it shows a banner instead:
+// if Claude only added lines, Save keeps them; otherwise it's a real conflict.
+const POLL_MS = 2000;
+let pollBusy = false;
+async function pollOpenFile() {
+  if (pollBusy || document.hidden || !state.doc || !state.sessionMeta || !state.currentProject) return;
+  if ($('btn-save').textContent === 'Saving…') return;
+  const doc = state.doc;
+  const m = state.sessionMeta;
+  pollBusy = true;
+  try {
+    // Once a change has been judged, only ask again if the file moves on
+    // (the append check reads the file, which is slow for huge sessions).
+    const judged = state.stale && state.staleAt;
+    const q = m.hash && !judged ? `?mtime=${m.mtime}&size=${m.size}&hash=${m.hash}` : '';
+    const st = await api(relUrl('/api/stat') + q);
+    if (judged && st.exists && `${st.mtime}:${st.size}` === state.staleAt) return;
+    if (judged && st.exists) { state.staleAt = null; return; } // moved on: judge again next tick
+    if (doc !== state.doc || m !== state.sessionMeta) return;
+    if (!st.exists) { state.stale = 'gone'; renderStale(); return; }
+    if (Math.abs(st.mtime - m.mtime) <= 1 && st.size === m.size) {
+      if (state.stale) { state.stale = null; state.staleAt = null; renderStale(); }
+      return;
+    }
+    if (!isDirty() && !editingNow()) return liveReload(st);
+    state.stale = st.appendOnly ? 'appended' : 'conflict';
+    state.staleAt = `${st.mtime}:${st.size}`;
+    renderStale();
+  } catch { /* offline for a moment; try again next tick */ } finally { pollBusy = false; }
+}
+// Someone is typing in a field right now: don't yank it away mid-word.
+function editingNow() {
+  const a = document.activeElement;
+  return !!a && (a.tagName === 'TEXTAREA' || a.tagName === 'INPUT') && $('content').contains(a);
+}
+async function liveReload() {
+  const box = state.editorView === 'chat' ? $('chat') : state.editorView === 'structured' ? $('events') : null;
+  const atBottom = box && box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  const top = box ? box.scrollTop : 0;
+  const open = new Set(state.events.filter((e) => !e.collapsed).map((e) => e.obj && e.obj.uuid).filter(Boolean));
+  if (state.doc.kind === 'jsonl') {
+    const wasRaw = state.editorView === 'raw';
+    if (wasRaw) state.editorView = prefGet('view', 'chat') === 'chat' ? 'chat' : 'structured';
+    await loadJsonlWindow(state.win && state.win.windowed ? state.win.start : 0, false, true);
+    if (wasRaw) switchView('raw');
+    for (const e of state.events) if (e.obj && open.has(e.obj.uuid)) e.collapsed = false;
+    if (open.size) renderView();
+  } else if (state.editorView === 'file') await loadPlainFile();
+  if (box) box.scrollTop = atBottom ? box.scrollHeight : top;
+  refreshFiles().then(renderFileBar);
+}
+function renderStale() {
+  const b = $('stale-bar');
+  b.innerHTML = '';
+  b.hidden = !state.stale;
+  if (!state.stale) return;
+  const msg = {
+    appended: 'Claude added to this chat while you were editing. Saving keeps your edits and the new messages.',
+    conflict: 'This file was changed by something else while you were editing. Saving now would fail.',
+    gone: 'This file was deleted from disk.',
+  }[state.stale];
+  b.className = 'stale-bar ' + state.stale;
+  b.appendChild(el('span', null, msg));
+  if (state.stale !== 'gone') {
+    const r = el('button', 'btn small', 'Discard my edits and reload');
+    r.onclick = () => reloadSession(false);
+    b.appendChild(r);
+  }
 }
 
 /* ---------------- Chat view ---------------- */
@@ -1273,9 +1409,11 @@ function renderBreadcrumb() {
   }
   if (state.doc) {
     const rel = state.doc.rel.slice();
-    if (state.currentSession) rel[0] = rel[0].replace(state.currentSession.id, state.currentSession.id.slice(0, 8) + '…');
+    const s = state.currentSession;
+    const name = s && (s.title || cleanPrompt(s.firstPrompt));
+    if (s) rel[0] = rel[0].replace(s.id + '.jsonl', name || s.id.slice(0, 8) + '…').replace(s.id, name || s.id.slice(0, 8) + '…');
     bc.appendChild(el('span', 'sep', '/'));
-    const c = el('span', 'crumb mono', rel.join('/'));
+    const c = el('span', 'crumb' + (name ? '' : ' mono'), rel.join('/'));
     c.title = state.doc.rel.join('/');
     bc.appendChild(c);
   }
@@ -1316,7 +1454,6 @@ function init() {
   $('raw-editor').oninput = () => { state._structurallyDirty = true; validateRaw(); };
   $('pg-prev').onclick = () => pageBy(-1);
   $('pg-next').onclick = () => pageBy(1);
-  $('btn-delete-file').onclick = deleteCurrentFile;
 
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 's') {
@@ -1331,6 +1468,15 @@ function init() {
   renderBreadcrumb();
   if (DESKTOP) initDesktop(); else $('machine-bar').hidden = true;
   loadProjects();
+  // Remote machines answer through a T3 terminal, so they're asked less often.
+  let lastPoll = 0;
+  setInterval(() => {
+    const every = state.machine === 'local' ? POLL_MS : POLL_MS * 3;
+    if (Date.now() - lastPoll < every - 100) return;
+    lastPoll = Date.now();
+    pollOpenFile();
+  }, POLL_MS);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) pollOpenFile(); });
 }
 
 /* ---------------- Desktop: machines + T3 Connect ---------------- */

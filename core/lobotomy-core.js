@@ -21,7 +21,7 @@ const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
 
-const VERSION = 4;
+const VERSION = 5;
 const PROJECTS_ROOT = process.env.LOBOTOMY_PROJECTS_ROOT || path.join(os.homedir(), '.claude', 'projects');
 // V8 caps a single string at ~512 MB, so a bigger body couldn't be decoded anyway.
 const MAX_BODY = 500 * 1024 * 1024;
@@ -53,6 +53,26 @@ function prettifyProject(name) {
   let s = name.replace(/^([A-Za-z])--/, '$1:/');
   s = s.replace(/-/g, '/');
   return s;
+}
+
+// The project's real path, read from the "cwd" field near the top of one of
+// its sessions. Folder names are a lossy encoding ("-" for "/" and for "-"),
+// so this is what the sidebar shows when it can find it. Cached for good:
+// a project folder's path never changes.
+const cwdCache = new Map();
+async function projectCwd(dir, name, jsonlNames) {
+  if (cwdCache.has(name)) return cwdCache.get(name);
+  for (const f of jsonlNames.slice(0, 3)) {
+    let fh;
+    try {
+      fh = await fsp.open(path.join(dir, f), 'r');
+      const buf = Buffer.alloc(65536);
+      const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+      const m = /"cwd":("(?:[^"\\]|\\.)*")/.exec(buf.subarray(0, bytesRead).toString('utf8'));
+      if (m) { const cwd = JSON.parse(m[1]); cwdCache.set(name, cwd); return cwd; }
+    } catch { /* unreadable */ } finally { if (fh) await fh.close().catch(() => {}); }
+  }
+  return null;
 }
 
 function extractText(content) {
@@ -196,10 +216,11 @@ async function listProjects() {
     const dir = path.join(PROJECTS_ROOT, e.name);
     let sessions = 0, memory = 0, otherEntries = 0;
     let lastModified = 0;
+    const jsonls = [];
     try {
       const files = await fsp.readdir(dir, { withFileTypes: true });
       for (const f of files) {
-        if (f.isFile() && f.name.endsWith('.jsonl')) sessions++;
+        if (f.isFile() && f.name.endsWith('.jsonl')) { sessions++; jsonls.push(f.name); }
         else if (f.isDirectory() && f.name === 'memory') {
           try { memory = (await fsp.readdir(path.join(dir, 'memory'))).length; } catch { /* ignore */ }
         } else otherEntries++;
@@ -211,9 +232,11 @@ async function listProjects() {
     } catch { /* ignore */ }
     // Show every project folder with anything in it (memory-only ones too).
     if (sessions + memory + otherEntries === 0) continue;
+    const cwd = await projectCwd(dir, e.name, jsonls);
     projects.push({
       name: e.name,
-      displayPath: prettifyProject(e.name),
+      displayPath: cwd || prettifyProject(e.name),
+      exactPath: !!cwd,
       sessions,
       memory,
       lastModified,
@@ -267,6 +290,24 @@ async function listFiles(projectName, prefix) {
 const WINDOW_THRESHOLD = 24 * 1024 * 1024;
 const WINDOW_LINES = 1500;
 
+// sha1 of the first `size` bytes of `file`.
+function hashPrefix(file, size) {
+  return new Promise((resolve, reject) => {
+    const h = require('crypto').createHash('sha1');
+    if (size <= 0) return resolve(h.digest('hex'));
+    fs.createReadStream(file, { start: 0, end: size - 1 })
+      .on('data', (c) => h.update(c)).on('end', () => resolve(h.digest('hex'))).on('error', reject);
+  });
+}
+
+// Did `file` only grow since it was {size, hash}? That's Claude (or T3)
+// appending a turn while the file is open here, and it's safe to keep both.
+async function onlyAppended(file, st, base) {
+  if (!base || typeof base.hash !== 'string' || !Number.isInteger(base.size)) return false;
+  if (st.size < base.size) return false;
+  try { return (await hashPrefix(file, base.size)) === base.hash; } catch { return false; }
+}
+
 // Stream `file` line by line, calling onLine(line, index). Resolves with
 // { lines, endsWithNewline }.
 function forEachLine(file, onLine) {
@@ -293,11 +334,17 @@ async function getJsonl(projectName, rel, query) {
   const sessionId = rel.join('/').replace(/\.jsonl$/, '');
   let st;
   try { st = await fsp.stat(file); } catch { return fail(404, 'Session not found'); }
-  const windowed = st.size > WINDOW_THRESHOLD || query.has('start');
-  const start = Math.max(0, Number(query.get('start')) || 0);
+  const windowed = st.size > WINDOW_THRESHOLD || (query.has('start') && query.get('start') !== 'end');
   const limit = windowed ? Math.max(1, Math.min(20000, Number(query.get('limit')) || WINDOW_LINES)) : Infinity;
+  let start = Math.max(0, Number(query.get('start')) || 0);
+  // ?start=end: the last window, where a chat's latest messages are.
+  if (windowed && query.get('start') === 'end') {
+    const { lines } = await forEachLine(file, () => {});
+    start = Math.max(0, lines - limit);
+  }
   const end = start + limit;
   const events = [];
+  const hashP = hashPrefix(file, st.size).catch(() => null);
   const { lines, endsWithNewline } = await forEachLine(file, (raw, index) => {
     if (index < start || index >= end) return;
     let parsed = null, parseError = null;
@@ -310,6 +357,7 @@ async function getJsonl(projectName, rel, query) {
     id: sessionId,
     size: st.size,
     mtime: st.mtimeMs,
+    hash: await hashP,
     endsWithNewline,
     total: lines,
     windowed,
@@ -345,6 +393,16 @@ function spliceFile(file, start, end, newLines, mode) {
         } catch (e) { reject(e); }
       });
     }, (e) => { out.destroy(); fsp.unlink(tmp).catch(() => {}); reject(e); });
+  });
+}
+
+function readRange(file, start, end) {
+  return new Promise((resolve, reject) => {
+    if (end <= start) return resolve('');
+    const parts = [];
+    fs.createReadStream(file, { start, end: end - 1 })
+      .on('data', (c) => parts.push(c)).on('end', () => resolve(Buffer.concat(parts).toString('utf8')))
+      .on('error', reject);
   });
 }
 
@@ -403,8 +461,27 @@ async function saveJsonl(projectName, rel, req) {
   let current;
   try { current = await fsp.stat(file); }
   catch { return fail(404, 'Session not found'); }
-  const bad = checkMtime(current, payload.expectedMtime, payload.force);
+  let bad = checkMtime(current, payload.expectedMtime, payload.force);
+  // The file only grew since it was loaded (Claude replied meanwhile): save
+  // the edits and keep the new lines after them, instead of refusing.
+  let appended = null;
+  if (bad && bad[0] === 409 && await onlyAppended(file, current, payload.base)) {
+    bad = null;
+    appended = { from: payload.base.size, to: current.size };
+  }
   if (bad) return fail(bad[0], bad[1]);
+  let mergedLines = 0;
+  if (appended && !payload.range) {
+    const tail = await readRange(file, appended.from, appended.to);
+    const extra = tail.split('\n').filter((l) => l.trim());
+    const err = validateJsonl(tail);
+    if (err) return fail(409, 'File changed on disk since it was loaded. Reload to merge.');
+    mergedLines = extra.length;
+    if (extra.length) outText += extra.join('\n') + '\n';
+  } else if (appended) {
+    // A windowed save splices into the current file, so new lines survive.
+    mergedLines = -1;
+  }
 
   // { range: {start, end} } replaces only that slice of a windowed session.
   if (payload.range) {
@@ -418,6 +495,7 @@ async function saveJsonl(projectName, rel, req) {
     await atomicWrite(file, outText, current.mode);
   }
   const st = await fsp.stat(file);
+  const hash = await hashPrefix(file, st.size).catch(() => null);
   // Only top-level sessions are T3 threads; subagent transcripts aren't.
   let t3 = null;
   if (rel.length === 1 && payload.syncT3 !== false) {
@@ -427,7 +505,7 @@ async function saveJsonl(projectName, rel, req) {
     t3 = syncToT3(sessionId, objs);
     if (t3 && t3.threadId) t3.claude = restartT3Claude(sessionId, t3.threadId);
   }
-  return json(200, { ok: true, mtime: st.mtimeMs, size: st.size, t3 });
+  return json(200, { ok: true, mtime: st.mtimeMs, size: st.size, hash, t3, merged: mergedLines });
 }
 
 // --- Generic file API -----------------------------------------------------
@@ -725,6 +803,21 @@ function restartT3Claude(sessionId, threadId) {
   return 'restarted';
 }
 
+// Cheap change check for the open file, polled by the page. With
+// ?size=&hash= (from the load) it also says whether the file only grew.
+async function statFile(projectName, rel, query) {
+  const file = projectFile(projectName, rel);
+  if (!file) return fail(400, 'Invalid path');
+  let st;
+  try { st = await fsp.stat(file); } catch { return json(200, { exists: false }); }
+  const out = { exists: true, mtime: st.mtimeMs, size: st.size };
+  const unchanged = Math.abs(st.mtimeMs - Number(query.get('mtime'))) <= 1 && st.size === Number(query.get('size'));
+  if (query.has('hash') && !unchanged) {
+    out.appendOnly = await onlyAppended(file, st, { size: Number(query.get('size')), hash: query.get('hash') });
+  }
+  return json(200, out);
+}
+
 // --- Dispatch ---------------------------------------------------------------
 
 async function dispatch(req) {
@@ -742,6 +835,7 @@ async function dispatch(req) {
   if (seg.length >= 3 && seg[1] === 'jsonl' && m === 'GET') return getJsonl(seg[2], seg.slice(3), query);
   if (seg.length >= 3 && seg[1] === 'jsonl' && m === 'PUT') return saveJsonl(seg[2], seg.slice(3), req);
   if (seg.length >= 3 && seg[1] === 'files' && m === 'GET') return listFiles(seg[2], seg.slice(3));
+  if (seg.length >= 4 && seg[1] === 'stat' && m === 'GET') return statFile(seg[2], seg.slice(3), query);
   if (seg.length >= 4 && seg[1] === 'file') {
     const file = projectFile(seg[2], seg.slice(3));
     if (!file) return fail(400, 'Invalid path');

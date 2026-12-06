@@ -635,3 +635,19 @@ body {
 .meta-line.dirty { box-shadow: inset 2px 0 0 var(--amber); }
 .meta-type { font-family: var(--mono); font-size: 10.5px; text-transform: uppercase; letter-spacing: .3px; white-space: nowrap; }
 .meta-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ---------- Changed-on-disk banner ---------- */
+.stale-bar {
+  display: flex; align-items: center; gap: 12px; padding: 8px 18px; font-size: 12.5px;
+  border-bottom: 1px solid var(--border-soft);
+}
+.stale-bar span { flex: 1; }
+.stale-bar.appended { background: rgba(110,168,254,0.10); color: #b9d3ff; }
+.stale-bar.conflict, .stale-bar.gone { background: rgba(255,107,129,0.10); color: #ffb3bf; }
+
+.file-bar .spacer { flex: 1; }
+.fb-delete {
+  background: none; border: 1px solid transparent; color: var(--text-faint);
+  border-radius: 8px; padding: 4px 10px; cursor: pointer; font-size: 12px;
+}
+.fb-delete:hover { color: var(--red); border-color: rgba(255,107,129,0.5); }

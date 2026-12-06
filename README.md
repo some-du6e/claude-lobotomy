@@ -41,6 +41,11 @@ Click any message to edit it. The slider sets how much you see, from just the
 messages, through tool calls, thinking and system events, to everything. The
 **Events** view has the same slider and edits every field of every line.
 
+An open chat refreshes by itself when Claude adds to it. If you have unsaved
+edits it shows a banner instead, and saving keeps both your edits and Claude's
+new messages. If something else rewrote the file, the save is refused rather
+than overwriting it.
+
 ### Chats started in T3 Code
 
 T3 Code keeps its own copy of each chat, and its Claude keeps the chat in

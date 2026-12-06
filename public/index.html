@@ -34,8 +34,8 @@
       <div class="empty-state" id="empty-state">
         <div class="empty-icon">✳</div>
         <h1>Claude Lobotomy</h1>
-        <p>Pick a project on the left, then a session — then rewrite whatever Claude remembers.</p>
-        <p class="hint">Edits write straight to the .jsonl — keep Claude Code closed on it.</p>
+        <p>Pick a project on the left, then a chat, then rewrite whatever Claude remembers.</p>
+        <p class="hint">Saves write straight to Claude's files and can't be undone. An open chat refreshes by itself while you haven't changed anything.</p>
       </div>
 
       <div class="editor" id="editor" hidden>
@@ -64,11 +64,12 @@
             </div>
             <button class="btn ghost" id="btn-add">+ Event</button>
             <button class="btn ghost" id="btn-new-file" hidden>+ Memory note</button>
-            <button class="btn ghost danger" id="btn-delete-file" title="Delete this file from disk">Delete file</button>
             <button class="btn ghost" id="btn-reload">Reload</button>
             <button class="btn primary" id="btn-save" disabled>Save</button>
           </div>
         </div>
+
+        <div class="stale-bar" id="stale-bar" hidden></div>
 
         <div class="chat" id="chat" hidden></div>
 
