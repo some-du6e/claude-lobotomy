@@ -52,6 +52,8 @@ class Store {
 let store, clerk, keyP, relay;
 const machines = new Map(); // id -> { id, label, kind, remote?, status }
 let win;
+let quitting = false; // set by Cmd+Q / app.quit(), read by the window's close guard
+app.on('before-quit', () => { quitting = true; });
 
 function key() { return keyP; }
 
@@ -237,12 +239,17 @@ function createWindow() {
   win.on('close', (e) => {
     if (win._forceClose) return;
     e.preventDefault();
+    // Cancelling the close also cancels a Cmd+Q in progress, so remember it
+    // and quit again once the window is allowed to close.
+    const wasQuitting = quitting;
+    quitting = false;
+    const done = () => { win._forceClose = true; win.close(); if (wasQuitting) app.quit(); };
     win.webContents.executeJavaScript('typeof isDirty==="function"&&isDirty()').then((dirty) => {
       if (!dirty || require('electron').dialog.showMessageBoxSync(win, {
         type: 'warning', buttons: ['Discard', 'Cancel'], defaultId: 1, cancelId: 1,
         message: 'Discard unsaved changes?',
-      }) === 0) { win._forceClose = true; win.close(); }
-    }).catch(() => { win._forceClose = true; win.close(); });
+      }) === 0) done();
+    }).catch(done);
   });
   win.loadURL('lobotomy://app/');
 }
