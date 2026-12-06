@@ -48,6 +48,10 @@ Click any message to edit it. The slider sets how much you see, from just the
 messages, through tool calls, thinking and system events, to everything. The
 **Events** view has the same slider and edits every field of every line.
 
+Hover a message or tool call for **Delete** (a tool call and its result go
+together) or **Delete from here**, which rewinds the chat to just before it.
+Nothing changes on disk until you save.
+
 An open chat refreshes by itself when Claude adds to it. If you have unsaved
 edits it shows a banner instead, and saving keeps both your edits and Claude's
 new messages. If something else rewrote the file, the save is refused rather
@@ -65,7 +69,8 @@ Lobotomy also:
   message and it reads the edited file. If Claude is mid-reply it's left
   alone; save again when it's done.
 
-Only Claude's reply text is copied into T3's database; edits to your own
+Deleted messages and replies disappear from T3 too, and Claude forgets them
+once it restarts. Only Claude's reply text is copied into T3's database; edits to your own
 messages, tool calls and thinking still reach Claude through the file. This
 writes to T3's database directly, which T3 doesn't officially support.
 

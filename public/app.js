@@ -736,6 +736,7 @@ function renderEvent(ev, i, type, role, summary) {
   actions.appendChild(mk('↑', 'ghost', () => moveEvent(i, -1), 'Move up'));
   actions.appendChild(mk('↓', 'ghost', () => moveEvent(i, 1), 'Move down'));
   actions.appendChild(el('span', 'spacer'));
+  actions.appendChild(mk('Delete from here', 'ghost danger', () => deleteFrom(ev), 'Delete this and every line after it'));
   actions.appendChild(mk('Delete', 'ghost danger', () => deleteEvent(i)));
   body.appendChild(actions);
 
@@ -983,9 +984,80 @@ function deleteEvent(i) {
   const ev = state.events[i];
   const type = ev.obj ? ev.obj.type : 'invalid';
   if (!confirm(`Delete event ${i} (${type})?`)) return;
-  state.events.splice(i, 1);
-  markGlobalDirty();
+  removeEvents([ev]);
   renderEvents();
+}
+
+/* ---------------- Deleting ---------------- */
+// Claude Code rebuilds a chat by walking parentUuid links back from the last
+// line, so removing a line from the middle must point its children at its
+// own parent, or everything before the gap silently drops out of the chat.
+function removeEvents(list) {
+  const gone = new Set(list);
+  const parentOf = new Map();
+  for (const ev of list) if (ev.obj && ev.obj.uuid) parentOf.set(ev.obj.uuid, ev.obj.parentUuid ?? null);
+  const resolve = (u) => { const seen = new Set(); while (u && parentOf.has(u) && !seen.has(u)) { seen.add(u); u = parentOf.get(u); } return u ?? null; };
+  state.events = state.events.filter((e) => !gone.has(e));
+  for (const e of state.events) {
+    const o = e.obj;
+    if (!o) continue;
+    let changed = false;
+    for (const k of ['parentUuid', 'logicalParentUuid']) {
+      if (o[k] && parentOf.has(o[k])) { o[k] = resolve(o[k]); changed = true; }
+    }
+    if (changed) markEventDirty(e);
+  }
+  markGlobalDirty();
+}
+// Remove one content block. A tool call and its result only make sense as a
+// pair (the API rejects one without the other), so they go together. An
+// event left with no content goes too.
+function deleteBlock(ev, b) {
+  const pairId = b.type === 'tool_use' ? b.id : b.type === 'tool_result' ? b.tool_use_id : null;
+  const emptied = [];
+  const strip = (e, pred) => {
+    const c = e.obj && e.obj.message && e.obj.message.content;
+    if (!Array.isArray(c)) return;
+    const next = c.filter((x) => !pred(x));
+    if (next.length === c.length) return;
+    e.obj.message.content = next;
+    if (next.length) markEventDirty(e); else emptied.push(e);
+  };
+  if (b._string || !Array.isArray(ev.obj.message.content)) emptied.push(ev);
+  else strip(ev, (x) => x === b);
+  if (pairId) {
+    for (const e of state.events) strip(e, (x) => x && ((x.type === 'tool_use' && x.id === pairId) || (x.type === 'tool_result' && x.tool_use_id === pairId)));
+  }
+  if (emptied.length) removeEvents(emptied); else markGlobalDirty();
+  renderView();
+  toast(pairId ? 'Deleted the tool call and its result. Save to keep it.' : 'Deleted. Save to keep it.', 'ok');
+}
+// Delete an event and everything after it: rewind the chat to just before it.
+function deleteFrom(ev) {
+  const w = state.win;
+  if (w && w.windowed && w.end < w.total) {
+    toast('This chat is too big to load whole. Go to its last page first, then delete from there.', 'err');
+    return;
+  }
+  const i = state.events.indexOf(ev);
+  if (i < 0) return;
+  const n = state.events.length - i;
+  if (!confirm(`Delete this and the ${n - 1} line${n === 2 ? '' : 's'} after it? Nothing changes on disk until you save.`)) return;
+  state.events = state.events.slice(0, i);
+  markGlobalDirty();
+  renderView();
+  toast(`Deleted ${n} line${n === 1 ? '' : 's'}. Save to keep it.`, 'ok');
+}
+function blockActions(ev, b) {
+  const bar = el('div', 'blk-actions');
+  const del = el('button', 'blk-btn', 'Delete');
+  del.title = b.type === 'tool_use' || b.type === 'tool_result' ? 'Delete this tool call and its result' : 'Delete this message';
+  del.onclick = (e) => { e.stopPropagation(); e.preventDefault(); deleteBlock(ev, b); };
+  const from = el('button', 'blk-btn', 'Delete from here');
+  from.title = 'Delete this and everything after it';
+  from.onclick = (e) => { e.stopPropagation(); e.preventDefault(); deleteFrom(ev); };
+  bar.append(del, from);
+  return bar;
 }
 function addEvent() {
   const template = state.currentSession
@@ -1122,6 +1194,7 @@ function t3SaveMessage(t3, merged) {
   if (merged > 0) parts.push(`Kept ${merged} new line${merged === 1 ? '' : 's'} that arrived while you were editing.`);
   if (!t3 || t3.skipped) return parts.join(' ');
   if (t3.error) return parts.join(' ') + ' T3 Code wasn\'t updated: ' + t3.error;
+  if (t3.removed) parts.push(`Removed ${t3.removed} repl${t3.removed === 1 ? 'y' : 'ies'} from T3 Code.`);
   if (t3.updated) parts.push(`Updated ${t3.updated} repl${t3.updated === 1 ? 'y' : 'ies'} in T3 Code; reopen the chat there to see ${t3.updated === 1 ? 'it' : 'them'}.`);
   if (t3.claude === 'restarted') parts.push('Restarted Claude for this chat, so its next answer sees your edits.');
   else if (t3.claude === 'busy') parts.push('Claude is mid-reply in T3, so it won\'t see these edits until its process restarts. Save again once it\'s done.');
@@ -1342,22 +1415,29 @@ function chatBlock(ev, b, role) {
   if (b.type === 'text') {
     const row = el('div', 'msg ' + side + (ev.obj.isSidechain ? ' side' : ''));
     row.appendChild(editableText('bubble', () => b.text || '', blockSetter(ev, b), ev));
+    const foot = el('div', 'msg-foot');
     const ts = ev.obj.timestamp;
-    if (ts) row.appendChild(el('div', 'msg-time', fmtTime(ts)));
+    if (ts) foot.appendChild(el('span', 'msg-time', fmtTime(ts)));
+    foot.appendChild(blockActions(ev, b));
+    row.appendChild(foot);
     return row;
   }
   if (b.type === 'thinking') {
     const d = el('details', 'tool thinking');
-    d.appendChild(el('summary', null, 'Thinking'));
+    const sum = el('summary');
+    sum.appendChild(el('span', 'tool-arg', 'Thinking'));
+    sum.appendChild(blockActions(ev, b));
+    d.appendChild(sum);
     d.appendChild(editableText('tool-body', () => b.thinking || '', (v) => { b.thinking = v; }, ev));
     return d;
   }
-  if (b.type === 'redacted_thinking') return el('div', 'tool thinking flat', 'Thinking (redacted)');
+  if (b.type === 'redacted_thinking') { const d = el('div', 'tool thinking flat', 'Thinking (redacted)'); d.appendChild(blockActions(ev, b)); return d; }
   if (b.type === 'tool_use') {
     const d = el('details', 'tool');
     const sum = el('summary');
     sum.appendChild(el('span', 'tool-name', b.name || 'tool'));
     sum.appendChild(el('span', 'tool-arg', toolSummary(b)));
+    sum.appendChild(blockActions(ev, b));
     d.appendChild(sum);
     d.appendChild(editableText('tool-body mono', () => JSON.stringify(b.input ?? {}, null, 2), (v) => {
       try { b.input = JSON.parse(v); } catch { return false; }
@@ -1370,6 +1450,7 @@ function chatBlock(ev, b, role) {
     const sum = el('summary');
     sum.appendChild(el('span', 'tool-name', b.is_error ? 'error' : 'result'));
     sum.appendChild(el('span', 'tool-arg', text.replace(/\s+/g, ' ').slice(0, 160) || '(empty)'));
+    sum.appendChild(blockActions(ev, b));
     d.appendChild(sum);
     const editable = typeof b.content === 'string' ||
       (Array.isArray(b.content) && b.content.filter((x) => x && x.type === 'text').length === 1 && b.content.every((x) => x && x.type === 'text'));
@@ -1380,8 +1461,10 @@ function chatBlock(ev, b, role) {
     } else d.appendChild(el('div', 'tool-body mono', text || '(not text; edit it in Events)'));
     return d;
   }
-  if (b.type === 'image' || b.type === 'document') return el('div', 'tool flat', b.type === 'image' ? 'Image' : 'Document');
-  return el('div', 'tool flat', `[${b.type}]`);
+  const flat = el('div', 'tool flat');
+  flat.appendChild(el('span', 'tool-arg', b.type === 'image' ? 'Image' : b.type === 'document' ? 'Document' : `[${b.type}]`));
+  flat.appendChild(blockActions(ev, b));
+  return flat;
 }
 
 // A one-line marker for everything that isn't a message. Clicking it opens
@@ -1396,6 +1479,10 @@ function chatMeta(ev, i, idx) {
   row.appendChild(el('span', 'meta-text', (o ? summarize(o) : ev.error || '').replace(/\s+/g, ' ').slice(0, 200)));
   row.title = 'Open in the Events view';
   row.onclick = () => openInEvents(ev);
+  const del = el('button', 'blk-btn', 'Delete');
+  del.onclick = (e) => { e.stopPropagation(); removeEvents([ev]); renderView(); toast('Deleted. Save to keep it.', 'ok'); };
+  const bar = el('div', 'blk-actions'); bar.appendChild(del);
+  row.appendChild(bar);
   return row;
 }
 function openInEvents(ev) {

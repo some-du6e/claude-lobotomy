@@ -483,6 +483,19 @@ async function saveJsonl(projectName, rel, req) {
     mergedLines = -1;
   }
 
+  // What the chat said before this save, so replies and prompts that were
+  // deleted can be removed from T3 too.
+  let before = null;
+  if (rel.length === 1 && payload.syncT3 !== false) {
+    before = [];
+    const lo = payload.range ? payload.range.start : 0;
+    const hi = payload.range ? payload.range.end : Infinity;
+    await forEachLine(file, (line, i) => {
+      if (i < lo || i >= hi || !/"type":"(user|assistant)"/.test(line)) return;
+      try { before.push(JSON.parse(line)); } catch { /* skip */ }
+    }).catch(() => { before = null; });
+  }
+
   // { range: {start, end} } replaces only that slice of a windowed session.
   if (payload.range) {
     const { start, end } = payload.range;
@@ -502,7 +515,7 @@ async function saveJsonl(projectName, rel, req) {
     const objs = Array.isArray(payload.events) ? payload.events
       : outText.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
     const sessionId = rel[0].replace(/\.jsonl$/, '');
-    t3 = syncToT3(sessionId, objs);
+    t3 = syncToT3(sessionId, objs, before);
     if (t3 && t3.threadId) t3.claude = restartT3Claude(sessionId, t3.threadId);
   }
   return json(200, { ok: true, mtime: st.mtimeMs, size: st.size, hash, t3, merged: mergedLines });
@@ -672,6 +685,21 @@ function assistantTexts(objs) {
 
 const encItem = (nativeId) => encodeURIComponent(nativeId);
 
+// Typed prompts (not tool results or injected context), as T3 shows them.
+function userPrompts(objs) {
+  const out = [];
+  for (const o of objs) {
+    if (!o || o.type !== 'user' || o.isMeta || o.isSidechain || !o.message) continue;
+    const c = o.message.content;
+    const text = typeof c === 'string' ? c
+      : Array.isArray(c) && c.length && c.every((b) => b && b.type === 'text') ? c.map((b) => b.text).join('\n') : null;
+    if (text == null || text.startsWith('<')) continue;
+    out.push(normPrompt(text));
+  }
+  return out;
+}
+const normPrompt = (t) => String(t).replace(/^\[T3 Code:[^\]]*\]\s*/, '').trim();
+
 function t3Status(sessionId) {
   let db;
   try { db = openT3Db(true); } catch (e) { return { available: false, reason: e.message }; }
@@ -684,7 +712,7 @@ function t3Status(sessionId) {
 
 // Mirror changed assistant text into T3. `objs` is the session as now saved
 // (or the saved window of it). Returns {threadId, updated} or {skipped}.
-function syncToT3(sessionId, objs) {
+function syncToT3(sessionId, objs, before) {
   let db;
   try { db = openT3Db(false); } catch (e) { return { error: 'Could not open T3 Code database: ' + e.message }; }
   if (!db) return { skipped: 'no T3 Code database here' };
@@ -692,7 +720,6 @@ function syncToT3(sessionId, objs) {
     const threadId = findT3Thread(db, sessionId);
     if (!threadId) return { skipped: 'not a T3 Code thread' };
     const texts = assistantTexts(objs);
-    if (!texts.size) return { threadId, updated: 0 };
     const getMsg = db.prepare(
       `SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id = ? AND thread_id = ?`);
     const setMsg = db.prepare(
@@ -718,8 +745,43 @@ function syncToT3(sessionId, objs) {
         JSON.stringify(payload), prev ? prev.metadata_json : '{}');
     };
     let updated = 0;
+    let removed = 0;
+    const delMsg = db.prepare(`DELETE FROM orchestration_v2_projection_messages WHERE message_id = ? AND thread_id = ?`);
+    const delItem = db.prepare(`DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ? AND thread_id = ?`);
     db.exec('BEGIN IMMEDIATE');
     try {
+      // Deleted in Lobotomy -> deleted from T3's view of the chat. T3 has no
+      // "message deleted" event, so only its projection rows go: the chat
+      // looks right on reopen, though a full rebuild of T3's projections
+      // from its event log would bring them back.
+      if (before) {
+        for (const nativeId of assistantTexts(before).keys()) {
+          if (texts.has(nativeId)) continue;
+          const a = delMsg.run('message:provider:claudeAgent:native-item:' + encItem(nativeId), threadId).changes;
+          const b = delItem.run('turn-item:provider:claudeAgent:native-item:' + encItem(nativeId), threadId).changes;
+          if (a || b) removed++;
+        }
+        // Prompts have T3's own ids, so match them by text: each prompt that
+        // appears fewer times now than before loses its latest copies.
+        const count = (list) => list.reduce((m, t) => m.set(t, (m.get(t) || 0) + 1), new Map());
+        const was = count(userPrompts(before));
+        const now = count(userPrompts(objs));
+        const gone = new Map();
+        for (const [t, n] of was) if (n > (now.get(t) || 0)) gone.set(t, n - (now.get(t) || 0));
+        if (gone.size) {
+          const rows = db.prepare(
+            `SELECT message_id, payload_json FROM orchestration_v2_projection_messages
+             WHERE thread_id = ? AND role = 'user' ORDER BY created_at DESC`).all(threadId);
+          for (const r of rows) {
+            const t = normPrompt(JSON.parse(r.payload_json).text || '');
+            if (!gone.get(t)) continue;
+            gone.set(t, gone.get(t) - 1);
+            delMsg.run(r.message_id, threadId);
+            delItem.run('turn-item:message:' + encodeURIComponent(r.message_id), threadId);
+            removed++;
+          }
+        }
+      }
       for (const [nativeId, text] of texts) {
         const msgId = 'message:provider:claudeAgent:native-item:' + encItem(nativeId);
         const itemId = 'turn-item:provider:claudeAgent:native-item:' + encItem(nativeId);
@@ -749,7 +811,7 @@ function syncToT3(sessionId, objs) {
       try { db.exec('ROLLBACK'); } catch {}
       throw e;
     }
-    return { threadId, updated };
+    return { threadId, updated, removed };
   } catch (e) {
     return { error: 'T3 Code sync failed: ' + e.message };
   } finally { db.close(); }

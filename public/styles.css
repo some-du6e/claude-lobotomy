@@ -678,3 +678,17 @@ body {
 .tp-more:hover { color: var(--accent); }
 .tp-toggle { display: flex; align-items: center; gap: 6px; padding: 14px 10px 6px; font-size: 12px; color: var(--text-faint); cursor: pointer; }
 #event-filter { min-width: 180px; }
+
+/* ---------- Delete buttons in the chat ---------- */
+.msg-foot { display: flex; align-items: center; gap: 10px; margin-top: 4px; padding: 0 4px; }
+.msg.me .msg-foot { flex-direction: row-reverse; }
+.msg-foot .msg-time { margin-top: 0; padding: 0; }
+.blk-actions { display: inline-flex; gap: 4px; opacity: 0; transition: opacity .12s; }
+.msg:hover .blk-actions, .tool:hover .blk-actions, .meta-line:hover .blk-actions, .blk-actions:focus-within { opacity: 1; }
+.blk-btn {
+  background: none; border: 1px solid transparent; color: var(--text-faint); cursor: pointer;
+  font: 11px var(--ui); padding: 1px 6px; border-radius: 5px;
+}
+.blk-btn:hover { color: var(--red); border-color: rgba(255,107,129,0.45); }
+.tool > summary .blk-actions, .tool.flat .blk-actions { margin-left: auto; flex-shrink: 0; }
+.tool.flat { display: flex; align-items: center; gap: 9px; }
