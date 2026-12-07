@@ -13,6 +13,9 @@
       <span class="logo">✳</span>
       <span class="brand-name">Claude Lobotomy</span>
     </div>
+    <div class="machine-bar" id="machine-bar" hidden>
+      <button class="machine-btn" id="machine-btn" title="Choose a machine"></button>
+    </div>
     <nav class="breadcrumb" id="breadcrumb"></nav>
     <div class="topbar-actions" id="topbar-actions"></div>
   </header>
@@ -31,26 +34,44 @@
       <div class="empty-state" id="empty-state">
         <div class="empty-icon">✳</div>
         <h1>Claude Lobotomy</h1>
-        <p>Pick a project on the left, then a session — then rewrite whatever Claude remembers.</p>
-        <p class="hint">Edits write straight to the .jsonl — keep Claude Code closed on it.</p>
+        <p>Pick a project on the left, then a chat, then rewrite whatever Claude remembers.</p>
+        <p class="hint">Saves write straight to Claude's files and can't be undone. An open chat refreshes by itself while you haven't changed anything.</p>
       </div>
 
       <div class="editor" id="editor" hidden>
+        <div class="file-bar" id="file-bar"></div>
         <div class="editor-toolbar" id="editor-toolbar">
           <div class="toolbar-left">
             <input class="filter-input wide" id="event-filter" placeholder="Filter events by type or text…" />
             <span class="chip" id="event-count"></span>
+            <div class="pager" id="pager" hidden>
+              <button class="btn ghost" id="pg-prev" title="Previous window">‹</button>
+              <span class="chip" id="pg-label"></span>
+              <button class="btn ghost" id="pg-next" title="Next window">›</button>
+            </div>
+            <span class="chip" id="doc-info" hidden></span>
+            <span class="chip t3-chip" id="t3-chip" hidden>T3 thread</span>
           </div>
           <div class="toolbar-right">
-            <div class="view-toggle">
+            <label class="detail" id="detail-wrap" title="How much of the session to show">
+              <span class="detail-label" id="detail-label"></span>
+              <input type="range" id="detail" min="0" max="4" step="1" value="0" />
+            </label>
+            <div class="view-toggle" id="view-toggle">
+              <button data-view="chat" id="view-chat">Chat</button>
               <button data-view="structured" class="active" id="view-structured">Events</button>
               <button data-view="raw" id="view-raw">Raw JSONL</button>
             </div>
             <button class="btn ghost" id="btn-add">+ Event</button>
+            <button class="btn ghost" id="btn-new-file" hidden>+ Memory note</button>
             <button class="btn ghost" id="btn-reload">Reload</button>
             <button class="btn primary" id="btn-save" disabled>Save</button>
           </div>
         </div>
+
+        <div class="stale-bar" id="stale-bar" hidden></div>
+
+        <div class="chat" id="chat" hidden></div>
 
         <div class="events" id="events"></div>
 
@@ -58,9 +79,21 @@
           <textarea class="raw-editor" id="raw-editor" spellcheck="false"></textarea>
           <div class="raw-status" id="raw-status"></div>
         </div>
+
+        <div class="file-view" id="file-view" hidden></div>
       </div>
     </section>
   </main>
+
+  <div class="modal" id="machines-modal" hidden>
+    <div class="modal-card" role="dialog" aria-label="Machines">
+      <div class="modal-head">
+        <h2>Machines</h2>
+        <button class="icon-btn" onclick="closeMachines()" title="Close">✕</button>
+      </div>
+      <div class="modal-body" id="machines-body"></div>
+    </div>
+  </div>
 
   <div class="toast-wrap" id="toast-wrap"></div>
 
