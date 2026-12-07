@@ -65,9 +65,13 @@ Lobotomy also:
 
 - updates Claude's replies in T3's database, so T3 shows your edits after you
   reopen the chat (an open chat doesn't refresh by itself);
-- stops that chat's idle Claude process, so T3 starts a fresh one on your next
-  message and it reads the edited file. If Claude is mid-reply it's left
-  alone; save again when it's done.
+- on macOS and Linux, stops that chat's idle Claude process, so T3 starts a
+  fresh one on your next message and it reads the edited file. If Claude is
+  mid-reply it's left alone, and keeps the old text until its process next
+  restarts. To force that, wait for the reply to finish, then make your edit
+  again (or any small edit) and save.
+- on Windows, Claude isn't restarted automatically. Restart T3 Code (or switch
+  the chat's model and back) after saving so Claude reads the edited file.
 
 Deleted messages and replies disappear from T3 too, and Claude forgets them
 once it restarts. Only Claude's reply text is copied into T3's database; edits to your own
@@ -96,7 +100,7 @@ node server.js            # http://localhost:4517
   - **JSON** — the raw event as pretty-printed JSON, with live validation, for surgical edits.
 - 📎 **Edit everything else Claude Code keeps** — each session's subagent transcripts and their `.meta.json`, workflow journals and scripts, saved tool results, custom titles, plus project-level files like `memory/*.md`. JSONL files get the event editor, text and JSON get a text editor, images and PDFs get a preview with replace-by-upload, and you can delete any single file or start a new memory note.
 - 🐘 **Open huge sessions** — files over 24 MB load 1500 events at a time with ‹ › paging, and saving rewrites only the window you edited.
-- 🔀 **Restructure the session** — duplicate, delete, reorder (↑/↓) and add events, filter by type or text, or switch the entire file to a **Raw JSONL** view and edit it as one document.
+- 🔀 **Restructure the session** — duplicate, delete, reorder (↑/↓) and add events, filter by type or text, or switch to a **Raw JSONL** view and edit it as one document (the whole file, or for a huge session, the page that's loaded).
 - 💾 **Save** (`Ctrl/Cmd+S`) — writes the file atomically (temp file + rename).
 
 ## 🛡 Safety

@@ -18,7 +18,12 @@ const state = {
   win: null,               // jsonl window: { start, end, total, windowed }
   textDirty: false,        // text/json file editor has unsaved edits
   showFiles: false,        // session-files panel open
+  editRev: 0,              // bumped on every edit; async results compare it before replacing the editor
+  saving: false,           // a save is in flight
 };
+// Any edit to the open document. Loads and saves started before an edit see
+// a different number when they finish, and leave the newer edit alone.
+function bumpRev() { state.editRev++; }
 const enc = encodeURIComponent;
 const DESKTOP = !!(window.lobotomy && window.lobotomy.desktop);
 state.machine = 'local';
@@ -103,7 +108,7 @@ function summarize(obj) {
   if (obj.customTitle) return 'title: ' + obj.customTitle;
   if (obj.aiTitle) return 'ai title: ' + obj.aiTitle;
   if (obj.agentName) return 'agent: ' + obj.agentName;
-  if (obj.prUrl) return obj.prUrl;
+  if (obj.prUrl) return String(obj.prUrl);
   if (obj.operation) return obj.operation + (obj.content ? ': ' + obj.content : '');
   if (obj.totalCostUSD != null) return '$' + Number(obj.totalCostUSD).toFixed(2);
   if (Array.isArray(obj.tools)) return 'tools: ' + obj.tools.join(', ');
@@ -172,7 +177,7 @@ async function loadHome() {
   state.view = 't3';
   $('side-back').hidden = true;
   $('sidebar-title').textContent = 'Chats';
-  $('sidebar-list').innerHTML = `<div class="loading">${state.machine === 'local' ? 'Loading…' : 'Connecting to ' + machineLabel() + '…'}</div>`;
+  showSidebarLoading();
   const forMachine = state.machine;
   try {
     const data = await api(A('/api/t3'));
@@ -184,6 +189,12 @@ async function loadHome() {
   } catch {
     if (forMachine === state.machine) loadProjects(true); // older helper without /api/t3
   }
+}
+// The label comes from a remote machine's descriptor, so it goes in as text.
+function showSidebarLoading() {
+  const list = $('sidebar-list');
+  list.innerHTML = '';
+  list.appendChild(el('div', 'loading', state.machine === 'local' ? 'Loading…' : 'Connecting to ' + machineLabel() + '…'));
 }
 function homeSwitch(active, noT3) {
   const tabs = el('div', 'side-tabs');
@@ -247,9 +258,10 @@ async function openThread(p, t) {
   if (!confirmDiscard()) return;
   state.currentProject = { name: t.folder, displayPath: p.title, t3: true };
   state.sessions = [];
-  state.currentSession = { id: t.sessionId, title: t.title, threadId: t.threadId };
+  const sess = state.currentSession = { id: t.sessionId, title: t.title, threadId: t.threadId };
   renderT3Home();
   await refreshFiles();
+  if (state.currentSession !== sess) return; // another chat was opened meanwhile
   const me = state.files.find((x) => x.path === t.sessionId + '.jsonl');
   if (me) state.currentSession.size = me.size;
   await openDoc([t.sessionId + '.jsonl'], true);
@@ -261,7 +273,7 @@ async function loadProjects(noT3) {
   state.noT3 = !!noT3;
   $('side-back').hidden = true;
   $('sidebar-title').textContent = 'Projects';
-  $('sidebar-list').innerHTML = `<div class="loading">${state.machine === 'local' ? 'Loading…' : 'Connecting to ' + machineLabel() + '…'}</div>`;
+  showSidebarLoading();
   const forMachine = state.machine;
   try {
     const data = await api(A('/api/projects'));
@@ -311,23 +323,31 @@ async function openProject(p) {
   $('sidebar-title').title = p.displayPath;
   $('sidebar-list').innerHTML = '<div class="loading">Loading chats…</div>';
   renderBreadcrumb();
+  const forMachine = state.machine;
+  const current = () => forMachine === state.machine && state.currentProject === p && state.view === 'sessions';
   try {
     const [data, files] = await Promise.all([
       api(A(`/api/projects/${enc(p.name)}/sessions`)),
       api(A(`/api/files/${enc(p.name)}`)),
     ]);
+    if (!current()) return; // switched machine or project meanwhile
     state.sessions = data.sessions;
     state.files = files.files;
     renderSessions();
     playEnter($('sidebar-list'));
   } catch (e) {
+    if (!current()) return;
     $('sidebar-list').innerHTML = '';
     toast(e.message, 'err');
   }
 }
 async function refreshFiles() {
-  if (!state.currentProject) return;
-  try { state.files = (await api(A(`/api/files/${enc(state.currentProject.name)}`))).files; } catch { /* keep old */ }
+  const p = state.currentProject, forMachine = state.machine;
+  if (!p) return;
+  try {
+    const files = (await api(A(`/api/files/${enc(p.name)}`))).files;
+    if (p === state.currentProject && forMachine === state.machine) state.files = files;
+  } catch { /* keep old */ }
 }
 // Files that aren't a session transcript or inside a session's folder.
 function projectLevelFiles() {
@@ -395,9 +415,11 @@ function renderLooseFiles(list, files, f) {
   }
 }
 async function newMemoryNote() {
+  if (!confirmDiscard()) return;
   const name = prompt('New memory file name (inside memory/):', 'note.md');
   if (!name) return;
   if (/[\\/]|^\.\.?$/.test(name)) { toast('Use a plain file name, no slashes', 'err'); return; }
+  const doc = state.doc, rev = state.editRev, project = state.currentProject;
   try {
     await fetch(A(`/api/file/${enc(state.currentProject.name)}/memory/${enc(name)}`),
       { method: 'PUT', headers: { 'X-Create': '1' }, body: '' }).then(async (r) => {
@@ -408,7 +430,10 @@ async function newMemoryNote() {
     toast(e.message === 'Parent folder not found' ? 'This project has no memory/ folder yet' : e.message, 'err');
     return;
   }
+  if (project !== state.currentProject) return;
   await refreshFiles();
+  // Something else was opened or edited while the file was created: leave it.
+  if (doc !== state.doc || rev !== state.editRev) { renderSessions(); toast('Created memory/' + name, 'ok'); return; }
   state.currentSession = null;
   renderSessions();
   openDoc(['memory', name]);
@@ -484,6 +509,7 @@ async function openDoc(rel, fresh) {
   state.textDirty = false;
   state._structurallyDirty = false;
   state.events = [];
+  chatDrafts.clear();
   $('empty-state').hidden = true;
   $('editor').hidden = false;
   renderFileBar();
@@ -494,6 +520,7 @@ async function openDoc(rel, fresh) {
 
 async function loadJsonlWindow(start, animate, quiet) {
   const doc = state.doc;
+  const rev = state.editRev;
   const keep = state.doc && state.doc._loaded && (state.editorView === 'chat' || state.editorView === 'structured');
   if (!keep) state.editorView = 'structured';
   syncViewToggle();
@@ -501,11 +528,18 @@ async function loadJsonlWindow(start, animate, quiet) {
   try {
     const data = await api(relUrl('/api/jsonl') + (start ? `?start=${start}` : ''));
     if (doc !== state.doc) return; // another file was opened meanwhile
+    if (doc._loaded && rev !== state.editRev) {
+      // Edited while this was loading: keep the edits, don't swap the page
+      // under them. A live refresh is judged again on the next poll.
+      if (!quiet) { renderView(); toast('Didn\'t load: you changed something while it was loading.', 'err'); }
+      return;
+    }
     state.sessionMeta = { mtime: data.mtime, size: data.size, hash: data.hash, endsWithNewline: data.endsWithNewline };
     state.stale = null; state.staleAt = null;
     state.win = { start: data.start, end: data.end, total: data.total, windowed: data.windowed };
     state.t3 = data.t3 && data.t3.threadId ? data.t3 : null;
     renderT3Chip();
+    chatDrafts.clear();
     state.events = data.events.map((ev) => ({
       uid: state.uidSeq++,
       obj: ev.parsed,
@@ -533,7 +567,8 @@ async function loadJsonlWindow(start, animate, quiet) {
     if (animate) playEnter($(state.editorView === 'chat' ? 'chat' : 'events'));
     updateSaveState();
   } catch (e) {
-    $('events').innerHTML = '';
+    if (doc !== state.doc) return;
+    if (!quiet) $('events').innerHTML = '';
     toast(e.message, 'err');
   }
 }
@@ -545,11 +580,12 @@ function renderPager() {
   $('pg-prev').disabled = w.start <= 0;
   $('pg-next').disabled = w.end >= w.total;
 }
+const PAGE_LINES = 1500; // the core's WINDOW_LINES
 function pageBy(dir) {
   const w = state.win;
-  if (!w || !w.windowed || !confirmDiscard()) return;
-  const size = Math.max(1, w.end - w.start) || 1500;
-  loadJsonlWindow(Math.max(0, dir < 0 ? w.start - size : w.end), true);
+  if (!w || !w.windowed || state.saving || !confirmDiscard()) return;
+  // Step by the page size: the last window can be shorter than a full page.
+  loadJsonlWindow(Math.max(0, dir < 0 ? w.start - PAGE_LINES : w.end), true);
 }
 
 // Non-JSONL files: text/JSON in a textarea, images/PDFs previewed, anything
@@ -560,24 +596,29 @@ async function loadPlainFile() {
   const view = $('file-view');
   view.innerHTML = '<div class="loading">Loading…</div>';
   const url = relUrl('/api/file');
+  const doc = state.doc, rev = state.editRev;
+  const stillMine = () => doc === state.doc && rev === state.editRev; // not switched, not typed into
   let res;
-  try { res = await fetch(url); } catch (e) { toast(e.message, 'err'); return; }
+  try { res = await fetch(url); } catch (e) { if (doc === state.doc) toast(e.message, 'err'); return; }
+  if (!stillMine()) return; // another file was opened, or this one edited, meanwhile
   if (!res.ok) { view.innerHTML = ''; toast((await res.json().catch(() => ({}))).error || 'HTTP ' + res.status, 'err'); return; }
   const kind = res.headers.get('X-Kind');
   state.doc.kind = kind;
   state.sessionMeta = { mtime: Number(res.headers.get('X-Mtime')), size: Number(res.headers.get('X-Size')) };
   state.stale = null; state.staleAt = null;
+  renderStale();
   $('doc-info').hidden = false;
   $('doc-info').textContent = `${kind} · ${fmtBytes(state.sessionMeta.size)}`;
   view.innerHTML = '';
   if (kind === 'text' || kind === 'json') {
     let text = await res.text();
+    if (!stillMine()) return;
     if (kind === 'json') { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { /* show as-is */ } }
     const ta = el('textarea', 'raw-editor file-editor');
     ta.id = 'file-editor'; ta.spellcheck = false; ta.value = text;
     ta.onkeydown = (e) => handleTab(e, ta);
     const status = el('div', 'raw-status'); status.id = 'file-status';
-    ta.oninput = () => { state.textDirty = true; validateFileText(); updateSaveState(); };
+    ta.oninput = () => { state.textDirty = true; bumpRev(); validateFileText(); updateSaveState(); };
     view.append(ta, status);
     validateFileText();
   } else {
@@ -620,22 +661,28 @@ function fileTextError() {
 async function putPlain(body) {
   const btn = $('btn-save');
   btn.disabled = true; btn.textContent = 'Saving…';
+  state.saving = true;
+  const doc = state.doc, meta = state.sessionMeta, rev = state.editRev;
   try {
     const r = await fetch(relUrl('/api/file'), { method: 'PUT',
-      headers: { 'X-Expected-Mtime': String(state.sessionMeta.mtime) }, body });
+      headers: { 'X-Expected-Mtime': String(meta.mtime) }, body });
     const data = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(data.error || 'HTTP ' + r.status);
-    state.sessionMeta.mtime = data.mtime;
-    if (data.size != null) state.sessionMeta.size = data.size;
-    state.textDirty = false;
+    meta.mtime = data.mtime;
+    if (data.size != null) meta.size = data.size;
+    if (doc !== state.doc) { toast('Saved ' + doc.rel.join('/'), 'ok'); return; }
+    // Text typed after the save started wasn't sent; it stays unsaved.
+    if (rev === state.editRev) state.textDirty = false;
     state.stale = null; state.staleAt = null;
+    renderStale();
     toast('Saved', 'ok');
     refreshFiles().then(renderFileBar);
     if (state.doc.kind !== 'text' && state.doc.kind !== 'json') await loadPlainFile();
   } catch (e) {
-    if (String(e.message).includes('changed on disk')) { state.stale = 'conflict'; renderStale(); }
+    if (String(e.message).includes('changed on disk') && doc === state.doc) { state.stale = 'conflict'; renderStale(); }
     toast(String(e.message).includes('changed on disk') ? 'Not saved: the file was changed by something else since you opened it.' : 'Save failed: ' + e.message, 'err');
   } finally {
+    state.saving = false;
     btn.textContent = 'Save';
     updateSaveState();
   }
@@ -914,6 +961,7 @@ function renameKey(holder, oldKey, newKey, ev, node) {
 }
 function commitValue(ev, node) {
   ev.dirty = true;
+  bumpRev();
   try { ev.text = JSON.stringify(ev.obj, null, 2); } catch { /* ignore */ }
   ev.error = null;
   node.classList.add('dirty'); node.classList.remove('invalid');
@@ -931,6 +979,7 @@ function handleTab(e, ta) {
     const s = ta.selectionStart, en = ta.selectionEnd;
     ta.value = ta.value.slice(0, s) + '  ' + ta.value.slice(en);
     ta.selectionStart = ta.selectionEnd = s + 2;
+    ta.dispatchEvent(new Event('input')); // same dirty/validation path as typing
   }
 }
 
@@ -938,6 +987,7 @@ function handleTab(e, ta) {
 function onEventEdit(ev, ta, node) {
   ev.text = ta.value;
   ev.dirty = true;
+  bumpRev();
   try {
     ev.obj = JSON.parse(ta.value);
     ev.error = null;
@@ -1023,7 +1073,7 @@ function deleteBlock(ev, b) {
     e.obj.message.content = next;
     if (next.length) markEventDirty(e); else emptied.push(e);
   };
-  if (b._string || !Array.isArray(ev.obj.message.content)) emptied.push(ev);
+  if (!Array.isArray(ev.obj.message.content)) emptied.push(ev);
   else strip(ev, (x) => x === b);
   if (pairId) {
     for (const e of state.events) strip(e, (x) => x && ((x.type === 'tool_use' && x.id === pairId) || (x.type === 'tool_result' && x.tool_use_id === pairId)));
@@ -1073,16 +1123,17 @@ function addEvent() {
 function markGlobalDirty() {
   // Touch a flag so Save enables even if individual dirtiness is ambiguous.
   state._structurallyDirty = true;
+  bumpRev();
   updateSaveState();
 }
 
 /* ---------------- Save state ---------------- */
 function isDirty() {
-  return state.textDirty || state._structurallyDirty || state.events.some((e) => e.dirty);
+  return state.textDirty || state._structurallyDirty || liveDrafts() > 0 || state.events.some((e) => e.dirty);
 }
 function hasErrors() {
   if (state.editorView === 'file') return !!fileTextError();
-  return state.events.some((e) => e.error);
+  return state.events.some((e) => e.error) || liveDrafts() > 0;
 }
 function updateSaveState() {
   const dirty = isDirty();
@@ -1130,42 +1181,62 @@ function baseOf() {
 async function doSave(payload, count) {
   const btn = $('btn-save');
   btn.disabled = true; btn.textContent = 'Saving…';
+  state.saving = true;
+  // What this save wrote. Edits made while it's in flight weren't sent, so
+  // they must stay unsaved; a different file or window must stay untouched.
+  const doc = state.doc, meta = state.sessionMeta, win = state.win, rev = state.editRev;
   try {
     const data = await api(relUrl('/api/jsonl'),
       { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-    state.sessionMeta.mtime = data.mtime;
-    state.sessionMeta.size = data.size;
-    state.sessionMeta.hash = data.hash;
+    const kind = data.t3 && (data.t3.error || (data.t3.claude && data.t3.claude.error)) ? 'err' : 'ok';
+    if (doc !== state.doc) { toast(t3SaveMessage(data.t3, data.merged), kind); return; }
+    const editedMeanwhile = rev !== state.editRev;
+    if (data.merged && editedMeanwhile) {
+      // The file now holds the sent edits plus Claude's new lines; the page
+      // holds neither those lines nor a matching base. Keep the old mtime so
+      // saving again is refused instead of dropping Claude's lines.
+      state.stale = 'conflict'; state.staleAt = null;
+      renderStale();
+      toast(t3SaveMessage(data.t3, data.merged) + ' Your later edits were not saved: copy them, then reload.', 'err');
+      return;
+    }
+    meta.mtime = data.mtime;
+    meta.size = data.size;
+    meta.hash = data.hash;
     state.stale = null; state.staleAt = null;
+    renderStale();
     if (data.merged) {
       // New lines from Claude were kept after the edits; show them.
       state.events.forEach((e) => (e.dirty = false));
       state._structurallyDirty = false;
-      toast(t3SaveMessage(data.t3, data.merged), data.t3 && data.t3.error ? 'err' : 'ok');
-      await loadJsonlWindow(state.win ? state.win.start : 0);
+      toast(t3SaveMessage(data.t3, data.merged), kind);
+      await loadJsonlWindow(win ? win.start : 0);
       refreshFiles().then(renderFileBar);
       return;
     }
-    if (state.win) {
-      const delta = count - (state.win.end - state.win.start);
-      state.win.end = state.win.start + count;
-      state.win.total += delta;
+    if (win && win === state.win) {
+      const delta = count - (win.end - win.start);
+      win.end = win.start + count;
+      win.total += delta;
       renderPager();
     }
-    state.events.forEach((e) => (e.dirty = false));
-    state._structurallyDirty = false;
-    toast(t3SaveMessage(data.t3), data.t3 && data.t3.error ? 'err' : 'ok');
-    if (state.editorView === 'raw') await loadJsonlWindow(state.win ? state.win.start : 0);
-    else renderView();
+    if (!editedMeanwhile) {
+      state.events.forEach((e) => (e.dirty = false));
+      state._structurallyDirty = false;
+    }
+    toast(t3SaveMessage(data.t3), kind);
+    if (state.editorView === 'raw' && !editedMeanwhile) await loadJsonlWindow(state.win ? state.win.start : 0);
+    else if (state.editorView !== 'raw') renderView();
     updateSaveState();
     refreshFiles().then(renderFileBar);
   } catch (e) {
-    if (String(e.message).includes('changed on disk')) {
+    if (String(e.message).includes('changed on disk') && doc === state.doc) {
       state.stale = 'conflict';
       renderStale();
       toast('Not saved: the file was changed by something else since you opened it.', 'err');
     } else toast('Save failed: ' + e.message, 'err');
   } finally {
+    state.saving = false;
     btn.textContent = 'Save';
     updateSaveState();
   }
@@ -1196,8 +1267,12 @@ function t3SaveMessage(t3, merged) {
   if (t3.error) return parts.join(' ') + ' T3 Code wasn\'t updated: ' + t3.error;
   if (t3.removed) parts.push(`Removed ${t3.removed} repl${t3.removed === 1 ? 'y' : 'ies'} from T3 Code.`);
   if (t3.updated) parts.push(`Updated ${t3.updated} repl${t3.updated === 1 ? 'y' : 'ies'} in T3 Code; reopen the chat there to see ${t3.updated === 1 ? 'it' : 'them'}.`);
-  if (t3.claude === 'restarted') parts.push('Restarted Claude for this chat, so its next answer sees your edits.');
-  else if (t3.claude === 'busy') parts.push('Claude is mid-reply in T3, so it won\'t see these edits until its process restarts. Save again once it\'s done.');
+  const c = t3.claude;
+  if (c === 'restarted') parts.push('Asked Claude for this chat to stop, so T3 starts it fresh with your edits on the next message.');
+  else if (c === 'busy') parts.push('Claude is mid-reply in T3, so it still has the old chat loaded. T3 picks up your edits the next time its Claude restarts; to force that now, wait for the reply to finish, then edit and save again.');
+  else if (c === 'not running') parts.push('Claude isn\'t running for this chat, so it reads your edits when it next starts.');
+  else if (c === 'unsupported') parts.push('Couldn\'t restart Claude from here; it picks up your edits the next time it restarts.');
+  else if (c && typeof c === 'object' && c.error) parts.push('Couldn\'t restart Claude (' + c.error + '); it picks up your edits the next time it restarts.');
   return parts.join(' ');
 }
 
@@ -1210,7 +1285,7 @@ const POLL_MS = 2000;
 let pollBusy = false;
 async function pollOpenFile() {
   if (pollBusy || document.hidden || !state.doc || !state.sessionMeta || !state.currentProject) return;
-  if ($('btn-save').textContent === 'Saving…') return;
+  if (state.saving) return;
   const doc = state.doc;
   const m = state.sessionMeta;
   pollBusy = true;
@@ -1220,7 +1295,11 @@ async function pollOpenFile() {
     const judged = state.stale && state.staleAt;
     const q = m.hash && !judged ? `?mtime=${m.mtime}&size=${m.size}&hash=${m.hash}` : '';
     const st = await api(relUrl('/api/stat') + q);
-    if (judged && st.exists && `${st.mtime}:${st.size}` === state.staleAt) return;
+    if (judged && st.exists && `${st.mtime}:${st.size}` === state.staleAt) {
+      // Held back only because a field had focus: refresh now that it doesn't.
+      if (doc === state.doc && m === state.sessionMeta && !isDirty() && !editingNow()) return liveReload();
+      return;
+    }
     if (judged && st.exists) { state.staleAt = null; return; } // moved on: judge again next tick
     if (doc !== state.doc || m !== state.sessionMeta) return;
     if (!st.exists) { state.stale = 'gone'; renderStale(); return; }
@@ -1228,7 +1307,7 @@ async function pollOpenFile() {
       if (state.stale) { state.stale = null; state.staleAt = null; renderStale(); }
       return;
     }
-    if (!isDirty() && !editingNow()) return liveReload(st);
+    if (!isDirty() && !editingNow()) return liveReload();
     state.stale = st.appendOnly ? 'appended' : 'conflict';
     state.staleAt = `${st.mtime}:${st.size}`;
     renderStale();
@@ -1246,9 +1325,11 @@ async function liveReload() {
   const open = new Set(state.events.filter((e) => !e.collapsed).map((e) => e.obj && e.obj.uuid).filter(Boolean));
   if (state.doc.kind === 'jsonl') {
     const wasRaw = state.editorView === 'raw';
+    const rev = state.editRev;
     if (wasRaw) state.editorView = prefGet('view', 'chat') === 'chat' ? 'chat' : 'structured';
     await loadJsonlWindow(state.win && state.win.windowed ? state.win.start : 0, false, true);
-    if (wasRaw) switchView('raw');
+    if (wasRaw && rev !== state.editRev) { state.editorView = 'raw'; syncViewToggle(); } // typed in Raw meanwhile: keep it
+    else if (wasRaw) switchView('raw');
     for (const e of state.events) if (e.obj && open.has(e.obj.uuid)) e.collapsed = false;
     if (open.size) renderView();
   } else if (state.editorView === 'file') await loadPlainFile();
@@ -1287,7 +1368,7 @@ function prefSet(k, v) { try { localStorage.setItem('lob.' + k, String(v)); } ca
 
 function blocksOf(obj) {
   const c = obj && obj.message && obj.message.content;
-  if (typeof c === 'string') return [{ type: 'text', text: c, _string: true }];
+  if (typeof c === 'string') return [{ type: 'text', text: c }]; // stand-in block; blockSetter writes it back
   return Array.isArray(c) ? c : [];
 }
 // The lowest detail level at which an event shows up in the chat.
@@ -1320,39 +1401,62 @@ function renderView() {
 
 function markEventDirty(ev) {
   ev.dirty = true;
+  bumpRev();
   try { ev.text = JSON.stringify(ev.obj, null, 2); } catch { /* keep */ }
   ev._built = false; // rebuild its Events-view editor next time
   updateSaveState();
 }
 
-// Click-to-edit text. get() reads the current value; set(v) writes it back.
-function editableText(cls, get, set, ev) {
+// Chat edits whose text set() rejected (tool input that isn't valid JSON),
+// keyed by block: { ev, text }. They block Save and survive re-renders until
+// fixed or dropped with Escape.
+const chatDrafts = new Map();
+function liveDrafts() {
+  for (const [b, d] of chatDrafts) if (!state.events.includes(d.ev) || !blocksOf(d.ev.obj).includes(b)) chatDrafts.delete(b);
+  return chatDrafts.size;
+}
+
+// Click-to-edit text. get() reads the current value; set(v) writes it back
+// and returns false to reject it. draftKey keeps a rejected draft around.
+function editableText(cls, get, set, ev, draftKey) {
   const box = el('div', 'ce ' + cls);
   const show = () => {
     box.innerHTML = '';
     const v = get();
     box.appendChild(el('div', 'ce-text', v === '' ? '(empty)' : v));
     box.classList.toggle('empty', v === '');
+    box.tabIndex = 0; box.setAttribute('role', 'button');
   };
-  show();
-  box.title = 'Click to edit';
-  box.onclick = () => {
-    if (box.querySelector('textarea')) return;
+  const edit = (text, focus) => {
     const ta = el('textarea', 'ce-input');
-    ta.value = get(); ta.spellcheck = false;
+    ta.value = text; ta.spellcheck = false;
     box.innerHTML = '';
+    box.removeAttribute('role'); box.removeAttribute('tabindex');
     box.appendChild(ta);
-    autosize(ta);
-    ta.focus();
+    requestAnimationFrame(() => autosize(ta));
+    if (focus) ta.focus();
     ta.oninput = () => {
       autosize(ta);
       const ok = set(ta.value) !== false;
       box.classList.toggle('bad', !ok);
-      if (ok) { markEventDirty(ev); box.classList.add('dirty'); }
+      if (draftKey) { if (ok) chatDrafts.delete(draftKey); else chatDrafts.set(draftKey, { ev, text: ta.value }); }
+      if (ok) { markEventDirty(ev); box.classList.add('dirty'); } else { bumpRev(); updateSaveState(); }
     };
-    ta.onkeydown = (e) => { if (e.key === 'Escape') ta.blur(); else handleTab(e, ta); };
+    ta.onkeydown = (e) => {
+      if (e.key !== 'Escape') return handleTab(e, ta);
+      if (box.classList.contains('bad')) { // drop the broken draft, back to the last valid value
+        chatDrafts.delete(draftKey); box.classList.remove('bad'); updateSaveState(); show(); box.focus();
+      } else ta.blur();
+    };
     ta.onblur = () => { if (!box.classList.contains('bad')) show(); };
   };
+  show();
+  box.title = 'Click or press Enter to edit';
+  box.onclick = () => { if (!box.querySelector('textarea')) edit(get(), true); };
+  box.onkeydown = (e) => {
+    if (e.target === box && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); box.onclick(); }
+  };
+  if (draftKey && chatDrafts.has(draftKey)) { box.classList.add('bad'); edit(chatDrafts.get(draftKey).text, false); }
   if (ev.dirty) box.classList.add('dirty');
   return box;
 }
@@ -1360,7 +1464,8 @@ function editableText(cls, get, set, ev) {
 function blockSetter(ev, b) {
   return (v) => {
     b.text = v;
-    if (b._string) ev.obj.message.content = v;
+    // String content was shown through a stand-in block: write the string.
+    if (typeof ev.obj.message.content === 'string') ev.obj.message.content = v;
   };
 }
 
@@ -1398,7 +1503,7 @@ function renderChat() {
     }
     const role = o.type;
     for (const b of blocksOf(o)) {
-      if (blockLevel(b) > max) continue;
+      if (!b || typeof b !== 'object' || blockLevel(b) > max) continue;
       const node = chatBlock(ev, b, role);
       if (node) { node.dataset.idx = idx; col.appendChild(node); shown++; }
     }
@@ -1439,9 +1544,10 @@ function chatBlock(ev, b, role) {
     sum.appendChild(el('span', 'tool-arg', toolSummary(b)));
     sum.appendChild(blockActions(ev, b));
     d.appendChild(sum);
+    if (chatDrafts.has(b)) d.open = true; // keep an unfinished edit in view
     d.appendChild(editableText('tool-body mono', () => JSON.stringify(b.input ?? {}, null, 2), (v) => {
       try { b.input = JSON.parse(v); } catch { return false; }
-    }, ev));
+    }, ev, b));
     return d;
   }
   if (b.type === 'tool_result') {
@@ -1527,6 +1633,7 @@ function switchView(v) {
     return;
   }
   if (v === 'raw') {
+    if (liveDrafts()) { toast('Fix or drop (Escape) the invalid tool input first.', 'err'); return; }
     // Build raw text from current events.
     const lines = state.events.map((e) => {
       if (e.obj != null) return JSON.stringify(e.obj);
@@ -1606,6 +1713,7 @@ function showEmpty() {
   state.currentSession = null;
   state.doc = null;
   state.events = [];
+  chatDrafts.clear();
   state.textDirty = false;
   state._structurallyDirty = false;
   $('editor').hidden = true;
@@ -1636,7 +1744,7 @@ function init() {
     renderView();
   };
   $('view-raw').onclick = () => switchView('raw');
-  $('raw-editor').oninput = () => { state._structurallyDirty = true; validateRaw(); };
+  $('raw-editor').oninput = () => { state._structurallyDirty = true; bumpRev(); validateRaw(); };
   $('pg-prev').onclick = () => pageBy(-1);
   $('pg-next').onclick = () => pageBy(1);
 
@@ -1694,9 +1802,10 @@ function dotClass(m) {
   if (m.online === false) return 'off';
   return 'idle';
 }
+// Returns false when the user kept their unsaved edits instead.
 function switchMachine(id) {
-  if (id === state.machine) { closeMachines(); return; }
-  if (!confirmDiscard()) return;
+  if (id === state.machine) { closeMachines(); return true; }
+  if (!confirmDiscard()) return false;
   state.machine = id;
   state.currentProject = null;
   state.filter = '';
@@ -1706,6 +1815,7 @@ function switchMachine(id) {
   renderBreadcrumb();
   closeMachines();
   loadHome();
+  return true;
 }
 async function openMachines() {
   $('machines-modal').hidden = false;
@@ -1743,10 +1853,14 @@ function renderMachines() {
     }
     if (m.kind === 'paired') {
       const f = el('button', 'btn ghost small danger', 'Forget');
-      f.onclick = (e) => { e.stopPropagation(); if (m.id === state.machine) switchMachine('local'); window.lobotomy.forget(m.id); };
+      f.onclick = (e) => { e.stopPropagation(); if (m.id === state.machine && !switchMachine('local')) return; window.lobotomy.forget(m.id); };
       row.appendChild(f);
     }
     row.onclick = () => switchMachine(m.id);
+    row.tabIndex = 0; row.setAttribute('role', 'button');
+    row.onkeydown = (e) => {
+      if (e.target === row && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); switchMachine(m.id); }
+    };
     list.appendChild(row);
   }
   box.appendChild(list);
@@ -1762,7 +1876,7 @@ function renderMachines() {
     r.appendChild(el('strong', null, acct.email || 'signed in'));
     const so = el('button', 'btn ghost small', 'Sign out');
     so.onclick = async () => {
-      if (state.machines.find((m) => m.id === state.machine && m.kind === 'connect')) switchMachine('local');
+      if (state.machines.find((m) => m.id === state.machine && m.kind === 'connect') && !switchMachine('local')) return;
       await window.lobotomy.signOut().catch((e) => toast(e.message, 'err'));
       state.account = { signedIn: false }; renderMachines();
     };

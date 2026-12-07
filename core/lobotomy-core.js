@@ -20,6 +20,8 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
+const { StringDecoder } = require('string_decoder');
 
 const VERSION = 6;
 const PROJECTS_ROOT = process.env.LOBOTOMY_PROJECTS_ROOT || path.join(os.homedir(), '.claude', 'projects');
@@ -31,6 +33,8 @@ function json(status, obj) {
   return { status, headers: { 'Content-Type': 'application/json; charset=utf-8' }, body: Buffer.from(JSON.stringify(obj)) };
 }
 function fail(status, message) { return json(status, { error: message }); }
+// An error that safeDispatch turns into this HTTP status instead of a 500.
+function httpError(status, message) { const e = new Error(message); e.status = status; return e; }
 
 // Reject path traversal; ensure the resolved path stays inside `root`.
 function safeJoin(root, ...parts) {
@@ -44,6 +48,22 @@ function safeJoin(root, ...parts) {
   const base = path.resolve(root);
   if (resolved !== base && !resolved.startsWith(base + path.sep)) return null;
   return resolved;
+}
+
+// safeJoin checks the path string; the filesystem follows symlinks. So before
+// touching a file, confirm its real path (or its parent's, for a file that
+// doesn't exist yet) is still inside the real PROJECTS_ROOT. A link swapped in
+// between this check and the read/write (TOCTOU) isn't covered.
+async function contained(file) {
+  let root;
+  try { root = await fsp.realpath(PROJECTS_ROOT); } catch { return true; } // nothing there to follow
+  let real;
+  try { real = await fsp.realpath(file); } catch (e) {
+    if (e.code !== 'ENOENT') return false;
+    try { real = path.join(await fsp.realpath(path.dirname(file)), path.basename(file)); }
+    catch (e2) { return e2.code === 'ENOENT'; } // parent missing too: the operation will 404
+  }
+  return real === root || real.startsWith(root + path.sep);
 }
 
 // A folder name like "C--Users-kewld-Downloads" -> best-effort readable path.
@@ -117,6 +137,7 @@ function considerLine(line, m) {
   }
   let o;
   try { o = JSON.parse(line); } catch { return; }
+  if (!o || typeof o !== 'object') return;
   if (o.timestamp) {
     if (!m.firstTimestamp) m.firstTimestamp = o.timestamp;
     m.lastTimestamp = o.timestamp;
@@ -186,19 +207,61 @@ function looksLikeText(buf) {
   return !s.slice(0, -4).includes('�');
 }
 
-// Write atomically (temp file + rename) and keep the original file's mode, so
-// a 0600 session file doesn't come back 0644.
-async function atomicWrite(file, data, mode) {
-  const tmp = file + '.tmp-' + process.pid + '-' + Date.now();
-  await fsp.writeFile(tmp, data, { mode: mode & 0o777 });
+// A fresh staging name next to `file`; callers create it with 'wx'.
+function tmpPath(file) { return file + '.tmp-' + process.pid + '-' + crypto.randomBytes(8).toString('hex'); }
+
+// Last step of every write: set the mode, re-check that the target is still
+// the version the caller validated (`expect` = its earlier stat), then rename.
+// Returns the staged file's stat, i.e. the mtime of exactly what was written.
+// A write landing between the re-check and the rename isn't caught; Claude
+// Code doesn't take locks we could coordinate with.
+async function commitTmp(tmp, file, mode, expect) {
   try { await fsp.chmod(tmp, mode & 0o777); } catch { /* Windows */ }
+  if (expect) {
+    let now = null;
+    try { now = await fsp.stat(file); } catch { /* vanished */ }
+    if (!now || now.mtimeMs !== expect.mtimeMs || now.size !== expect.size) {
+      throw httpError(409, 'File changed on disk while saving. Reload to merge.');
+    }
+  }
+  const st = await fsp.stat(tmp);
   await fsp.rename(tmp, file);
+  return st;
 }
 
-// Resolve /<project>/<...rest> to a file path, or null if it escapes.
-function projectFile(projectName, rest) {
+// Write atomically (temp file + rename) and keep the original file's mode, so
+// a 0600 session file doesn't come back 0644. Returns {mtime, size, hash} of
+// the bytes written.
+// noReplace: hard-link into place instead of renaming, which fails if `file`
+// appeared in the meantime (409).
+async function atomicWrite(file, data, mode, expect, noReplace) {
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+  const tmp = tmpPath(file);
+  try {
+    await fsp.writeFile(tmp, buf, { mode: mode & 0o777, flag: 'wx' });
+    let st;
+    if (noReplace) {
+      try { await fsp.chmod(tmp, mode & 0o777); } catch { /* Windows */ }
+      st = await fsp.stat(tmp);
+      try { await fsp.link(tmp, file); } catch (e) {
+        if (e.code === 'EEXIST') throw httpError(409, 'File already exists');
+        throw e;
+      }
+      await fsp.unlink(tmp).catch(() => {});
+    } else st = await commitTmp(tmp, file, mode, expect);
+    return { mtime: st.mtimeMs, size: buf.length, hash: crypto.createHash('sha1').update(buf).digest('hex') };
+  } catch (e) {
+    await fsp.unlink(tmp).catch(() => {});
+    throw e;
+  }
+}
+
+// Resolve /<project>/<...rest> to a file path, or null if it escapes
+// (by name or through a symlink).
+async function projectFile(projectName, rest) {
   if (!rest.length) return null;
-  return safeJoin(PROJECTS_ROOT, projectName, ...rest);
+  const file = safeJoin(PROJECTS_ROOT, projectName, ...rest);
+  return file && await contained(file) ? file : null;
 }
 
 // --- API handlers ---------------------------------------------------------
@@ -248,7 +311,7 @@ async function listProjects() {
 
 async function listSessions(projectName) {
   const dir = safeJoin(PROJECTS_ROOT, projectName);
-  if (!dir) return fail(400, 'Invalid project name');
+  if (!dir || !await contained(dir)) return fail(400, 'Invalid project name');
   let files;
   try {
     files = await fsp.readdir(dir);
@@ -278,7 +341,7 @@ async function listSessions(projectName) {
 // Every file in a project folder (recursive), or under one session's folder.
 async function listFiles(projectName, prefix) {
   const dir = safeJoin(PROJECTS_ROOT, projectName, ...prefix);
-  if (!dir) return fail(400, 'Invalid path');
+  if (!dir || !await contained(dir)) return fail(400, 'Invalid path');
   try { await fsp.stat(dir); } catch { return fail(404, 'Not found'); }
   const files = (await walk(dir)).map((f) => ({ ...f, path: [...prefix, ...f.path].join('/') }));
   files.sort((a, b) => a.path.localeCompare(b.path));
@@ -293,7 +356,7 @@ const WINDOW_LINES = 1500;
 // sha1 of the first `size` bytes of `file`.
 function hashPrefix(file, size) {
   return new Promise((resolve, reject) => {
-    const h = require('crypto').createHash('sha1');
+    const h = crypto.createHash('sha1');
     if (size <= 0) return resolve(h.digest('hex'));
     fs.createReadStream(file, { start: 0, end: size - 1 })
       .on('data', (c) => h.update(c)).on('end', () => resolve(h.digest('hex'))).on('error', reject);
@@ -308,30 +371,36 @@ async function onlyAppended(file, st, base) {
   try { return (await hashPrefix(file, base.size)) === base.hash; } catch { return false; }
 }
 
-// Stream `file` line by line, calling onLine(line, index). Resolves with
-// { lines, endsWithNewline }.
-function forEachLine(file, onLine) {
-  return new Promise((resolve, reject) => {
-    let tail = '', index = 0, lastChar = '';
-    const stream = fs.createReadStream(file, { encoding: 'utf8', highWaterMark: 1 << 20 });
-    stream.on('data', (chunk) => {
-      if (chunk.length) lastChar = chunk[chunk.length - 1];
-      const parts = (tail + chunk).split('\n');
+// Stream `file` line by line, calling onLine(line, index); if it returns a
+// promise, reading waits for it. opts.size stops at that many bytes, and
+// opts.hash also hashes exactly the bytes read, so a caller's lines and hash
+// describe the same content even while the file grows. Resolves with
+// { lines, endsWithNewline, hash }.
+async function forEachLine(file, onLine, opts = {}) {
+  const h = opts.hash ? crypto.createHash('sha1') : null;
+  let tail = '', index = 0, lastByte = -1;
+  if (opts.size !== 0) {
+    const dec = new StringDecoder('utf8');
+    const stream = fs.createReadStream(file, opts.size != null
+      ? { highWaterMark: 1 << 20, end: opts.size - 1 } : { highWaterMark: 1 << 20 });
+    for await (const buf of stream) {
+      if (h) h.update(buf);
+      if (buf.length) lastByte = buf[buf.length - 1];
+      const parts = (tail + dec.write(buf)).split('\n');
       tail = parts.pop();
-      for (const p of parts) onLine(p, index++);
-    });
-    stream.on('end', () => {
-      if (tail !== '') onLine(tail, index++);
-      resolve({ lines: index, endsWithNewline: lastChar === '\n' });
-    });
-    stream.on('error', reject);
-  });
+      for (const p of parts) { const r = onLine(p, index++); if (r) await r; }
+    }
+    tail += dec.end();
+  }
+  if (tail !== '') { const r = onLine(tail, index++); if (r) await r; }
+  return { lines: index, endsWithNewline: lastByte === 10, hash: h ? h.digest('hex') : null };
 }
 
-async function getJsonl(projectName, rel, query) {
-  const file = projectFile(projectName, rel);
-  if (!file || !file.endsWith('.jsonl')) return fail(400, 'Invalid path');
-  const sessionId = rel.join('/').replace(/\.jsonl$/, '');
+// keepRaw: also return each valid line's original text (the /api/sessions shape).
+async function getJsonl(projectName, rel, query, keepRaw) {
+  const file = await projectFile(projectName, rel);
+  if (!file || !/\.jsonl$/i.test(file)) return fail(400, 'Invalid path');
+  const sessionId = rel.join('/').replace(/\.jsonl$/i, '');
   let st;
   try { st = await fsp.stat(file); } catch { return fail(404, 'Session not found'); }
   const windowed = st.size > WINDOW_THRESHOLD || (query.has('start') && query.get('start') !== 'end');
@@ -339,25 +408,26 @@ async function getJsonl(projectName, rel, query) {
   let start = Math.max(0, Number(query.get('start')) || 0);
   // ?start=end: the last window, where a chat's latest messages are.
   if (windowed && query.get('start') === 'end') {
-    const { lines } = await forEachLine(file, () => {});
+    const { lines } = await forEachLine(file, () => {}, { size: st.size });
     start = Math.max(0, lines - limit);
   }
   const end = start + limit;
   const events = [];
-  const hashP = hashPrefix(file, st.size).catch(() => null);
-  const { lines, endsWithNewline } = await forEachLine(file, (raw, index) => {
+  // One read, bounded to the stat'd size, gives both the events and the hash,
+  // so the save baseline matches exactly what the client holds.
+  const { lines, endsWithNewline, hash } = await forEachLine(file, (raw, index) => {
     if (index < start || index >= end) return;
     let parsed = null, parseError = null;
     try { parsed = JSON.parse(raw); } catch (e) { parseError = e.message; }
-    events.push(parseError ? { index, raw, parsed, parseError } : { index, parsed });
-  });
+    events.push(parseError || keepRaw ? { index, raw, parsed, parseError } : { index, parsed });
+  }, { size: st.size, hash: true });
   return json(200, {
     t3: rel.length === 1 ? t3Status(sessionId) : { available: false },
     project: projectName,
     id: sessionId,
     size: st.size,
     mtime: st.mtimeMs,
-    hash: await hashP,
+    hash,
     endsWithNewline,
     total: lines,
     windowed,
@@ -368,32 +438,50 @@ async function getJsonl(projectName, rel, query) {
 }
 
 // Replace lines [start, end) of `file` with `newLines`, streaming the rest
-// through to a temp file so the whole session never sits in memory.
-function spliceFile(file, start, end, newLines, mode) {
-  return new Promise((resolve, reject) => {
-    const tmp = file + '.tmp-' + process.pid + '-' + Date.now();
-    const out = fs.createWriteStream(tmp, { mode: mode & 0o777 });
+// through to a temp file so the whole session never sits in memory. Reads
+// only the first `expect.size` bytes, and commitTmp refuses if the file moved
+// past that. Each 1 MB batch is written before more is read. Returns
+// {mtime, size, hash} of the bytes written.
+async function spliceFile(file, start, end, newLines, mode, expect, force) {
+  const tmp = tmpPath(file);
+  const h = crypto.createHash('sha1');
+  let bytes = 0, pending = [], pendingLen = 0, closed = false;
+  const fh = await fsp.open(tmp, 'wx', mode & 0o777);
+  try {
+    const flush = async () => {
+      if (!pending.length) return;
+      const b = Buffer.concat(pending);
+      pending = []; pendingLen = 0;
+      h.update(b); bytes += b.length;
+      for (let off = 0; off < b.length;) off += (await fh.write(b, off, b.length - off)).bytesWritten;
+    };
+    const push = (s) => {
+      const b = Buffer.from(s + '\n');
+      pending.push(b); pendingLen += b.length;
+      return pendingLen >= (1 << 20) ? flush() : null;
+    };
     let inserted = false;
-    const insert = () => {
+    const insert = async () => {
       if (inserted) return;
       inserted = true;
-      for (const l of newLines) out.write(l + '\n');
+      for (const l of newLines) { const r = push(l); if (r) await r; }
     };
-    forEachLine(file, (line, i) => {
-      if (i === start) insert();
+    const { lines } = await forEachLine(file, async (line, i) => {
+      if (i === start) await insert();
       if (i >= start && i < end) return;
-      out.write(line + '\n');
-    }).then(() => {
-      insert(); // window was at (or past) the end of the file
-      out.end(async () => {
-        try {
-          try { await fsp.chmod(tmp, mode & 0o777); } catch { /* Windows */ }
-          await fsp.rename(tmp, file);
-          resolve();
-        } catch (e) { reject(e); }
-      });
-    }, (e) => { out.destroy(); fsp.unlink(tmp).catch(() => {}); reject(e); });
-  });
+      const r = push(line); if (r) await r;
+    }, { size: expect.size });
+    if (end > lines) throw httpError(409, `The file has only ${lines} lines, so lines ${start}-${end} can't be replaced. Reload.`);
+    await insert(); // a zero-width window at the end of the file
+    await flush();
+    await fh.close(); closed = true;
+    const st = await commitTmp(tmp, file, mode, force ? null : expect);
+    return { mtime: st.mtimeMs, size: bytes, hash: h.digest('hex') };
+  } catch (e) {
+    if (!closed) await fh.close().catch(() => {});
+    await fsp.unlink(tmp).catch(() => {});
+    throw e;
+  }
 }
 
 function readRange(file, start, end) {
@@ -421,15 +509,17 @@ function validateJsonl(text) {
   for (let i = 0; i < ls.length; i++) {
     const t = ls[i].trim();
     if (!t) continue;
-    try { JSON.parse(t); }
+    let o;
+    try { o = JSON.parse(t); }
     catch (e) { return `Line ${i + 1} is invalid JSON: ${e.message}`; }
+    if (!o || typeof o !== 'object' || Array.isArray(o)) return `Line ${i + 1} is not a JSON object`;
   }
   return null;
 }
 
 async function saveJsonl(projectName, rel, req) {
-  const file = projectFile(projectName, rel);
-  if (!file || !file.endsWith('.jsonl')) return fail(400, 'Invalid path');
+  const file = await projectFile(projectName, rel);
+  if (!file || !/\.jsonl$/i.test(file)) return fail(400, 'Invalid path');
 
   let payload;
   try {
@@ -456,6 +546,12 @@ async function saveJsonl(projectName, rel, req) {
     outText = payload.raw.endsWith('\n') ? payload.raw : payload.raw + '\n';
   } else {
     return fail(400, 'Expected { events: [...] } or { raw: "..." }');
+  }
+  if (payload.range) {
+    const { start, end } = payload.range;
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start) {
+      return fail(400, 'range must be {start, end} integers with 0 <= start <= end');
+    }
   }
 
   let current;
@@ -484,41 +580,49 @@ async function saveJsonl(projectName, rel, req) {
   }
 
   // What the chat said before this save, so replies and prompts that were
-  // deleted can be removed from T3 too.
+  // deleted can be removed from T3 too. For a window, also count the text
+  // blocks each message.id has before it, so T3 ids (<id>:text:<n>) line up.
   let before = null;
+  const prefixCounts = new Map();
   if (rel.length === 1 && payload.syncT3 !== false) {
     before = [];
     const lo = payload.range ? payload.range.start : 0;
     const hi = payload.range ? payload.range.end : Infinity;
     await forEachLine(file, (line, i) => {
-      if (i < lo || i >= hi || !/"type":"(user|assistant)"/.test(line)) return;
+      if (i >= hi || !/"type":"(user|assistant)"/.test(line)) return;
+      if (i < lo) {
+        if (!line.includes('"type":"assistant"') || !line.includes('"text"')) return;
+        try { assistantTexts([JSON.parse(line)], prefixCounts); } catch { /* skip */ }
+        return;
+      }
       try { before.push(JSON.parse(line)); } catch { /* skip */ }
-    }).catch(() => { before = null; });
+    }, { size: current.size }).catch(() => { before = null; });
   }
 
+  // Unless forced, the write re-checks the file is still `current` right
+  // before it lands, and a windowed save reads only those bytes.
+  const expect = payload.expectedMtime == null && payload.force === true ? null : current;
+  let written;
   // { range: {start, end} } replaces only that slice of a windowed session.
   if (payload.range) {
-    const { start, end } = payload.range;
-    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start) {
-      return fail(400, 'range must be {start, end} integers with 0 <= start <= end');
-    }
     const newLines = outText.split('\n').filter((l) => l.trim());
-    await spliceFile(file, start, end, newLines, current.mode);
+    written = await spliceFile(file, payload.range.start, payload.range.end, newLines, current.mode,
+      expect || { size: undefined }, !expect);
   } else {
-    await atomicWrite(file, outText, current.mode);
+    written = await atomicWrite(file, outText, current.mode, expect);
   }
-  const st = await fsp.stat(file);
-  const hash = await hashPrefix(file, st.size).catch(() => null);
+  // The baseline returned describes exactly the bytes written, not whatever is
+  // on disk a moment later, so a later append-merge can't skip lines.
   // Only top-level sessions are T3 threads; subagent transcripts aren't.
   let t3 = null;
   if (rel.length === 1 && payload.syncT3 !== false) {
     const objs = Array.isArray(payload.events) ? payload.events
       : outText.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
-    const sessionId = rel[0].replace(/\.jsonl$/, '');
-    t3 = syncToT3(sessionId, objs, before);
+    const sessionId = rel[0].replace(/\.jsonl$/i, '');
+    t3 = syncToT3(sessionId, objs, before, prefixCounts);
     if (t3 && t3.threadId) t3.claude = restartT3Claude(sessionId, t3.threadId);
   }
-  return json(200, { ok: true, mtime: st.mtimeMs, size: st.size, hash, t3, merged: mergedLines });
+  return json(200, { ok: true, mtime: written.mtime, size: written.size, hash: written.hash, t3, merged: mergedLines });
 }
 
 // --- Generic file API -----------------------------------------------------
@@ -598,16 +702,10 @@ async function putFile(file, req) {
       try { JSON.parse(text); } catch (e) { return fail(422, 'Invalid JSON: ' + e.message); }
     }
   }
-  // Re-check right before the write: the body upload can take a while.
-  if (current) {
-    try {
-      const again = await fsp.stat(file);
-      if (again.mtimeMs !== current.mtimeMs) return fail(409, 'File changed on disk during upload. Reload to merge.');
-    } catch { return fail(404, 'File vanished'); }
-  }
-  await atomicWrite(file, body, current ? current.mode : 0o600);
-  const st = await fsp.stat(file);
-  return json(200, { ok: true, mtime: st.mtimeMs, size: st.size });
+  // The write re-checks the file right before it lands (the body upload can
+  // take a while), and a create never replaces a file made meanwhile.
+  const w = await atomicWrite(file, body, current ? current.mode : 0o600, current, create);
+  return json(200, { ok: true, mtime: w.mtime, size: w.size });
 }
 
 async function deleteFile(file, req) {
@@ -666,12 +764,14 @@ function findT3Thread(db, sessionId) {
 }
 
 // Assistant text blocks in JSONL order: Map(nativeId -> text).
-function assistantTexts(objs) {
-  const counts = new Map();
+// `counts` (message.id -> text blocks seen so far) lets a window continue the
+// numbering from the lines before it; it's updated in place.
+function assistantTexts(objs, counts = new Map()) {
   const out = new Map();
   for (const o of objs) {
     if (!o || o.type !== 'assistant' || o.isSidechain || !o.message || !o.message.id) continue;
-    const content = o.message.content;
+    let content = o.message.content;
+    if (typeof content === 'string') content = [{ type: 'text', text: content }];
     if (!Array.isArray(content)) continue;
     for (const b of content) {
       if (!b || b.type !== 'text') continue;
@@ -707,19 +807,25 @@ function t3Status(sessionId) {
   try {
     const threadId = findT3Thread(db, sessionId);
     return { available: true, threadId };
+  } catch (e) {
+    return { available: false, reason: e.message }; // e.g. mid-migration
   } finally { db.close(); }
 }
 
 // Mirror changed assistant text into T3. `objs` is the session as now saved
 // (or the saved window of it). Returns {threadId, updated} or {skipped}.
-function syncToT3(sessionId, objs, before) {
+// `prefixCounts` carries text-block counts from the lines before a window.
+// The thread id comes back even when mirroring fails, so the caller can still
+// restart the idle Claude process.
+function syncToT3(sessionId, objs, before, prefixCounts) {
   let db;
   try { db = openT3Db(false); } catch (e) { return { error: 'Could not open T3 Code database: ' + e.message }; }
   if (!db) return { skipped: 'no T3 Code database here' };
+  let threadId = null;
   try {
-    const threadId = findT3Thread(db, sessionId);
+    threadId = findT3Thread(db, sessionId);
     if (!threadId) return { skipped: 'not a T3 Code thread' };
-    const texts = assistantTexts(objs);
+    const texts = assistantTexts(objs, new Map(prefixCounts || []));
     const getMsg = db.prepare(
       `SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id = ? AND thread_id = ?`);
     const setMsg = db.prepare(
@@ -741,7 +847,7 @@ function syncToT3(sessionId, objs, before) {
     const now = new Date().toISOString();
     const event = (type, payload, id) => {
       const prev = lastEvent.get(threadId, type, id);
-      addEvent.run('event:lobotomy:' + require('crypto').randomUUID(), threadId, threadId, type, now,
+      addEvent.run('event:lobotomy:' + crypto.randomUUID(), threadId, threadId, type, now,
         JSON.stringify(payload), prev ? prev.metadata_json : '{}');
     };
     let updated = 0;
@@ -755,7 +861,7 @@ function syncToT3(sessionId, objs, before) {
       // looks right on reopen, though a full rebuild of T3's projections
       // from its event log would bring them back.
       if (before) {
-        for (const nativeId of assistantTexts(before).keys()) {
+        for (const nativeId of assistantTexts(before, new Map(prefixCounts || [])).keys()) {
           if (texts.has(nativeId)) continue;
           const a = delMsg.run('message:provider:claudeAgent:native-item:' + encItem(nativeId), threadId).changes;
           const b = delItem.run('turn-item:provider:claudeAgent:native-item:' + encItem(nativeId), threadId).changes;
@@ -813,7 +919,7 @@ function syncToT3(sessionId, objs, before) {
     }
     return { threadId, updated, removed };
   } catch (e) {
-    return { error: 'T3 Code sync failed: ' + e.message };
+    return { threadId, error: 'T3 Code sync failed: ' + e.message };
   } finally { db.close(); }
 }
 
@@ -858,7 +964,9 @@ function restartT3Claude(sessionId, threadId) {
   let db;
   try { db = openT3Db(true); } catch { return 'unsupported'; }
   if (!db) return 'unsupported';
-  try { if (threadBusy(db, threadId)) return 'busy'; } finally { db.close(); }
+  try { if (threadBusy(db, threadId)) return 'busy'; }
+  catch { return 'unsupported'; } // the save already landed; don't fail it over this
+  finally { db.close(); }
   const pids = claudeProcesses(sessionId);
   if (!pids.length) return 'not running';
   for (const pid of pids) { try { process.kill(pid, 'SIGTERM'); } catch {} }
@@ -868,7 +976,7 @@ function restartT3Claude(sessionId, threadId) {
 // Cheap change check for the open file, polled by the page. With
 // ?size=&hash= (from the load) it also says whether the file only grew.
 async function statFile(projectName, rel, query) {
-  const file = projectFile(projectName, rel);
+  const file = await projectFile(projectName, rel);
   if (!file) return fail(400, 'Invalid path');
   let st;
   try { st = await fsp.stat(file); } catch { return json(200, { exists: false }); }
@@ -964,14 +1072,14 @@ async function dispatch(req) {
   if (seg.length === 2 && seg[1] === 'projects' && m === 'GET') return listProjects();
   if (seg.length === 4 && seg[1] === 'projects' && seg[3] === 'sessions' && m === 'GET') return listSessions(seg[2]);
   // /api/sessions/:name/:id is the original route; it's /api/jsonl for <id>.jsonl.
-  if (seg.length === 4 && seg[1] === 'sessions' && m === 'GET') return getJsonl(seg[2], [seg[3] + '.jsonl'], query);
+  if (seg.length === 4 && seg[1] === 'sessions' && m === 'GET') return getJsonl(seg[2], [seg[3] + '.jsonl'], query, true);
   if (seg.length === 4 && seg[1] === 'sessions' && m === 'PUT') return saveJsonl(seg[2], [seg[3] + '.jsonl'], req);
   if (seg.length >= 3 && seg[1] === 'jsonl' && m === 'GET') return getJsonl(seg[2], seg.slice(3), query);
   if (seg.length >= 3 && seg[1] === 'jsonl' && m === 'PUT') return saveJsonl(seg[2], seg.slice(3), req);
   if (seg.length >= 3 && seg[1] === 'files' && m === 'GET') return listFiles(seg[2], seg.slice(3));
   if (seg.length >= 4 && seg[1] === 'stat' && m === 'GET') return statFile(seg[2], seg.slice(3), query);
   if (seg.length >= 4 && seg[1] === 'file') {
-    const file = projectFile(seg[2], seg.slice(3));
+    const file = await projectFile(seg[2], seg.slice(3));
     if (!file) return fail(400, 'Invalid path');
     if (m === 'GET') return getFile(file);
     if (m === 'PUT') return putFile(file, req);
@@ -982,7 +1090,7 @@ async function dispatch(req) {
 
 async function safeDispatch(req) {
   try { return await dispatch(req); }
-  catch (e) { return fail(500, 'Server error: ' + e.message); }
+  catch (e) { return e.status ? fail(e.status, e.message) : fail(500, 'Server error: ' + e.message); }
 }
 
 // --- Remote helper over a terminal -------------------------------------------
@@ -1003,6 +1111,9 @@ async function safeDispatch(req) {
 
 const CHUNK = 48 * 1024;
 const WINDOW = 6;
+// base64 grows a body by 4/3, and the JSON around it must stay one V8 string
+// (~512 MB), so bigger bodies get a 413 instead of a dropped connection.
+const MAX_REMOTE_BODY = 360 * 1024 * 1024;
 
 function serveStdio(leftover) {
   const zlib = require('zlib');
@@ -1017,10 +1128,17 @@ function serveStdio(leftover) {
     }
     if (p.acked >= p.chunks.length) pending.delete(id);
   };
+  const pack = (res) => zlib.gzipSync(JSON.stringify({
+    status: res.status, headers: res.headers || {}, body: (res.body || Buffer.alloc(0)).toString('base64'),
+  })).toString('base64');
   const respond = (id, res) => {
-    const packed = zlib.gzipSync(JSON.stringify({
-      status: res.status, headers: res.headers || {}, body: (res.body || Buffer.alloc(0)).toString('base64'),
-    })).toString('base64');
+    let packed;
+    try {
+      if (res.body && res.body.length > MAX_REMOTE_BODY) {
+        res = fail(413, `Too big to send from a remote machine (${Math.round(res.body.length / 1048576)} MB; the limit is ${MAX_REMOTE_BODY / 1048576} MB).`);
+      }
+      packed = pack(res);
+    } catch (e) { packed = pack(fail(500, 'Could not encode the response: ' + e.message)); }
     const chunks = [];
     for (let i = 0; i < packed.length; i += CHUNK) chunks.push(packed.slice(i, i + CHUNK));
     if (!chunks.length) chunks.push('');

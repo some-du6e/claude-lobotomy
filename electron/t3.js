@@ -103,6 +103,7 @@ class Clerk {
     }
     this.store.set('email', p.email);
     this.pending = null;
+    this.token = null; // never reuse a JWT fetched for a previous account
   }
 
   async sessionId() {
@@ -181,10 +182,18 @@ class Relay {
     this.clerk = clerk;
     this.key = key;
     this.access = null;
+    this.gen = 0;
+  }
+
+  /** Forget the relay token; called on every account change. */
+  reset() {
+    this.access = null;
+    this.gen++;
   }
 
   async accessToken() {
     if (this.access && this.access.expiresAt - Date.now() > 60_000) return this.access.token;
+    const gen = this.gen;
     const url = `${RELAY_URL}/v1/client/dpop-token`;
     const body = await readJson(
       await fetch(url, {
@@ -202,6 +211,7 @@ class Relay {
       }),
       'Relay token exchange',
     );
+    if (gen !== this.gen) throw new T3Error('Signed out of T3 Connect.');
     this.access = { token: body.access_token, expiresAt: Date.now() + body.expires_in * 1000 };
     return body.access_token;
   }
@@ -288,6 +298,10 @@ async function openPairedSession(pairingUrl) {
   try { u = new URL(pairingUrl.trim()); } catch { throw new T3Error("That doesn't look like a pairing link."); }
   const token = new URLSearchParams(u.hash.replace(/^#/, '')).get('token') || u.searchParams.get('token');
   if (!token) throw new T3Error('The pairing link has no #token=… part.');
+  const loopback = /^(localhost|127(\.\d+){3}|\[::1\])$/i.test(u.hostname);
+  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && loopback)) {
+    throw new T3Error('Pairing links must use https:// (plain http:// only works for this computer).');
+  }
   const httpBaseUrl = `${u.protocol}//${u.host}`;
   const descriptor = await readJson(await fetch(new URL('/.well-known/t3/environment', httpBaseUrl)), 'Environment lookup');
   const body = await exchangeCredential(httpBaseUrl, token, null);
@@ -335,6 +349,27 @@ async function socketUrl(key, session) {
 }
 
 // ---------- Effect RPC over WebSocket (JSON serialization) ----------
+
+const CALL_TIMEOUT = 30_000;
+
+// An encoded Effect Cause is a tree ({_tag:'Fail', error}, {_tag:'Die', defect},
+// {_tag:'Sequential'|'Parallel', left, right}, ...); older servers sent an
+// array. Returns the first Fail's error, else the first Die's defect.
+function causeError(cause) {
+  const nodes = [];
+  const walk = (c) => {
+    if (!c || typeof c !== 'object') return;
+    if (Array.isArray(c)) return c.forEach(walk);
+    if (c._tag === 'Sequential' || c._tag === 'Parallel') { walk(c.left); walk(c.right); return; }
+    nodes.push(c);
+  };
+  walk(cause);
+  const fail = nodes.find((c) => c._tag === 'Fail');
+  if (fail) return fail.error;
+  const die = nodes.find((c) => c._tag === 'Die');
+  if (die) return die.defect;
+  return nodes[0] ?? cause;
+}
 
 class Rpc {
   static async open(key, session) {
@@ -398,9 +433,9 @@ class Rpc {
         const exit = message.exit;
         if (exit._tag === 'Success') pending.done(exit.value);
         else {
-          const cause = exit.cause?.find((c) => c._tag === 'Fail') ?? exit.cause?.[0];
-          const error = cause?.error ?? cause?.defect ?? cause;
-          pending.fail(new T3Error(error?.message ?? error?._tag ?? 'RPC failed', error));
+          let error;
+          try { error = causeError(exit.cause); } catch { error = undefined; }
+          pending.fail(new T3Error(String(error?.message ?? error?._tag ?? 'RPC failed'), error));
         }
       }
     }
@@ -413,9 +448,22 @@ class Rpc {
     return id;
   }
 
-  call(tag, payload = {}) {
+  /** A call that hasn't answered in `ms` fails, and drops the connection
+   *  (its side effect is unknown, so the caller should start clean). */
+  call(tag, payload = {}, ms = CALL_TIMEOUT) {
     if (this.closed) return Promise.reject(new T3Error('Connection closed'));
-    return new Promise((done, fail) => this.request(tag, payload, { chunk() {}, done, fail }));
+    return new Promise((done, fail) => {
+      const timer = setTimeout(() => {
+        if (!this.pending.delete(String(id))) return;
+        fail(new T3Error(`${tag} timed out`));
+        this.close();
+      }, ms);
+      const id = this.request(tag, payload, {
+        chunk() {},
+        done: (v) => { clearTimeout(timer); done(v); },
+        fail: (e) => { clearTimeout(timer); fail(e); },
+      });
+    });
   }
 
   /** Calls onValue for each streamed item. Returns a function that cancels. */
@@ -436,6 +484,6 @@ class Rpc {
 }
 
 module.exports = {
-  T3Error, Clerk, DpopKey, Relay, Rpc,
+  T3Error, Clerk, DpopKey, Relay, Rpc, causeError,
   openRelaySession, openPairedSession, readJson, zlib,
 };

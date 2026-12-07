@@ -18,6 +18,9 @@ const CORE_SOURCE = fs.readFileSync(path.join(__dirname, '..', 'core', 'lobotomy
 const CORE_LINE = zlib.gzipSync(CORE_SOURCE).toString('base64');
 const WRITE_SLICE = 60000; // terminal.write takes at most 65,536 characters
 const CLEAR_EVERY = 2 * 1024 * 1024; // keep T3's stored scrollback small
+// A request is base64'd, gzipped and base64'd again into one string, and V8
+// strings stop around 512 MiB, so remote uploads get a lower cap than local.
+const MAX_BODY = 256 * 1024 * 1024;
 
 // No quote characters at all (strings come from regex .source), so it passes
 // through bash, zsh, fish and PowerShell inside single quotes. The marker is
@@ -56,9 +59,12 @@ class RemoteMachine {
     this.waiters = [];
     this.sinceClear = 0;
     this.wq = Promise.resolve();
+    this.open = null; // the request whose line is unterminated in the terminal
+    this.closeGen = 0;
   }
 
   async request(req) {
+    if (req.body && req.body.length > MAX_BODY) throw new T3Error(`Too big for a remote machine (limit ${MAX_BODY / 1048576} MB)`);
     await this.ensure();
     const id = String(++this.nextId);
     const msg = {
@@ -79,8 +85,9 @@ class RemoteMachine {
       }, ms);
       this.reqs.set(id, { chunks: [], total: -1, got: 0, resolve, reject, timer });
     });
+    const owner = {};
     for (let i = 0; i < line.length; i += WRITE_SLICE) {
-      this.write(line.slice(i, i + WRITE_SLICE)).catch((e) => this.fail(id, e));
+      this.write(line.slice(i, i + WRITE_SLICE), owner).catch((e) => this.fail(id, e));
     }
     return done;
   }
@@ -102,38 +109,68 @@ class RemoteMachine {
   }
 
   async start() {
+    // close() during startup bumps closeGen; stop at the next step instead of
+    // leaving a helper running that nobody owns.
+    const gen = this.closeGen;
+    const check = () => { if (gen !== this.closeGen) throw new T3Error('Closed'); };
     this.onStatus('connecting');
     const session = await this.getSession();
+    check();
     let os = 'linux';
     try {
       const d = await (await fetch(new URL('/.well-known/t3/environment', session.httpBaseUrl))).json();
       os = d.platform?.os || os;
     } catch { /* assume POSIX */ }
-    this.rpc = await Rpc.open(this.key, session);
-    this.rpc.onclose = () => this.reset(new T3Error(`Lost the connection to ${this.label}`));
+    check();
+    const rpc = await Rpc.open(this.key, session);
+    if (gen !== this.closeGen) { rpc.close(); check(); }
+    this.rpc = rpc;
+    // Handlers act only while this is still the current connection, so a slow
+    // close of an old one can't tear down its replacement.
+    const current = () => this.rpc === rpc;
+    rpc.onclose = () => { if (current()) this.reset(new T3Error(`Lost the connection to ${this.label}`)); };
     this.ids = { threadId: 'claude-lobotomy', terminalId: 'lob-' + Math.random().toString(36).slice(2, 10) };
     this.onStatus('starting helper');
-    await this.rpc.call('terminal.open', {
+    await rpc.call('terminal.open', {
       ...this.ids, cwd: os === 'windows' || os === 'win32' ? 'C:\\' : '/', cols: 200, rows: 50,
     });
-    this.stopAttach = this.rpc.stream('terminal.attach', this.ids, (ev) => this.onTerminal(ev),
-      (err) => this.reset(err || new T3Error(`The helper on ${this.label} stopped`)));
+    check();
+    this.stopAttach = rpc.stream('terminal.attach', this.ids, (ev) => { if (current()) this.onTerminal(ev); },
+      (err) => { if (current()) this.reset(err || new T3Error(`The helper on ${this.label} stopped`)); });
     // Leading space keeps it out of shell history where HISTCONTROL=ignorespace.
     await this.write(` node -e '${LOADER}'\r`);
     await this.waitFor('LOADER', 25_000,
       "Couldn't start Node on it. Claude Lobotomy needs `node` on that machine's PATH.");
+    check();
     await this.write(CORE_LINE + '\n');
     await this.waitFor('READY', 20_000, "The helper didn't start.");
+    check();
     this.ready = true;
     this.onStatus('ready');
   }
 
-  write(data) {
+  /** Queues one terminal.write. Slices of one request line share an `owner`:
+   *  once a slice fails, the rest of that line is dropped, and the next write
+   *  from anyone else first ends the partial line with a newline (the helper
+   *  ignores the garbled line and empty lines). */
+  write(data, owner = {}) {
     const rpc = this.rpc;
     const ids = this.ids;
-    const p = this.wq.then(() => {
+    const p = this.wq.then(async () => {
       if (!rpc || rpc.closed) throw new T3Error(`Not connected to ${this.label}`);
-      return rpc.call('terminal.write', { ...ids, data });
+      if (owner.failed) throw owner.failed;
+      if (this.open && this.open !== owner) {
+        await rpc.call('terminal.write', { ...ids, data: '\n' });
+        this.open = null;
+      }
+      try {
+        await rpc.call('terminal.write', { ...ids, data });
+      } catch (e) {
+        owner.failed = e;
+        if (this.rpc === rpc) this.open = owner; // it may have arrived in part; end it before the next write
+        throw e;
+      }
+      this.open = /[\r\n]$/.test(data) ? null : owner;
     });
     this.wq = p.catch(() => {});
     return p;
@@ -214,16 +251,18 @@ class RemoteMachine {
       rpc.call('terminal.close', { ...this.ids, deleteHistory: true }).catch(() => {}).finally(() => rpc.close());
     }
     this.rpc = null;
+    this.open = null;
     this.buf = '';
     if (wasReady) this.onStatus('disconnected');
   }
 
   async close() {
-    if (this.rpc && !this.rpc.closed) {
+    this.closeGen++;
+    if (this.ready && this.rpc && !this.rpc.closed) {
       try { await this.write('BYE\n'); } catch {}
     }
     this.reset(new T3Error('Closed'));
   }
 }
 
-module.exports = { RemoteMachine, LOADER };
+module.exports = { RemoteMachine, LOADER, MAX_BODY };

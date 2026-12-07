@@ -13,7 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const core = require('../core/lobotomy-core');
 const { Clerk, DpopKey, Relay, openRelaySession, openPairedSession, T3Error } = require('./t3');
-const { RemoteMachine } = require('./remote');
+const { RemoteMachine, MAX_BODY: REMOTE_MAX_BODY } = require('./remote');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const MIME = {
@@ -27,21 +27,36 @@ protocol.registerSchemesAsPrivileged([
 
 // ---------- Encrypted settings (Clerk client, DPoP key, sessions) ----------
 
+// Credentials are written to disk only when the OS can protect them. Without a
+// keychain/keyring (or with Linux's basic_text backend, a hardcoded key) they
+// stay in memory for this run, so the user signs in again next launch.
+const SECRET_KEYS = ['clerkClient', 'dpopKey', 'sessions'];
+function secureStorage() {
+  if (!safeStorage.isEncryptionAvailable()) return false;
+  if (process.platform !== 'linux' || typeof safeStorage.getSelectedStorageBackend !== 'function') return true;
+  return !['basic_text', 'unknown'].includes(safeStorage.getSelectedStorageBackend());
+}
+
 class Store {
   constructor(file) {
     this.file = file;
     this.data = {};
+    this.secure = secureStorage();
     try {
       const raw = fs.readFileSync(file);
       const text = safeStorage.isEncryptionAvailable() && raw[0] !== 0x7b ? safeStorage.decryptString(raw) : raw.toString('utf8');
       this.data = JSON.parse(text);
     } catch { /* first run, or unreadable: start clean */ }
+    // An older version may have written secrets unprotected: drop them from disk.
+    if (!this.secure && SECRET_KEYS.some((k) => k in this.data)) { try { this.save(); } catch {} }
   }
   get(k) { return this.data[k]; }
   set(k, v) { this.data[k] = v; this.save(); }
   delete(k) { delete this.data[k]; this.save(); }
   save() {
-    const text = JSON.stringify(this.data);
+    const data = { ...this.data };
+    if (!this.secure) for (const k of SECRET_KEYS) delete data[k];
+    const text = JSON.stringify(data);
     const out = safeStorage.isEncryptionAvailable() ? safeStorage.encryptString(text) : Buffer.from(text);
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     fs.writeFileSync(this.file + '.tmp', out, { mode: 0o600 });
@@ -52,6 +67,7 @@ class Store {
 let store, clerk, keyP, relay;
 const machines = new Map(); // id -> { id, label, kind, remote?, status }
 let win;
+let account = 0; // bumped on every sign-out, so late answers for the old account are dropped
 let quitting = false; // set by Cmd+Q / app.quit(), read by the window's close guard
 app.on('before-quit', () => { quitting = true; });
 
@@ -66,9 +82,14 @@ async function sessionFor(envId) {
   if (s && s.expiresAt - Date.now() > 180_000) return s;
   if (s && s.auth === 'bearer') throw new T3Error('The pairing for this machine expired. Pair it again.');
   const m = machines.get(envId);
+  // Pairing sessions aren't kept on disk without OS encryption.
+  if (!s && m && m.kind === 'paired' && !m.host) throw new T3Error('This pairing was not saved. Pair the machine again.');
+  const gen = account;
   const fresh = await openRelaySession(relay, envId, m ? m.label : envId);
-  sessions[envId] = fresh;
-  store.set('sessions', sessions);
+  if (gen !== account) throw new T3Error('Signed out of T3 Connect.');
+  const latest = store.get('sessions') || {};
+  latest[envId] = fresh;
+  store.set('sessions', latest);
   return fresh;
 }
 
@@ -100,8 +121,10 @@ async function refreshMachines() {
     if (!machines.has(id)) machines.set(id, { id, label, kind: 'paired', status: 'idle', online: null });
   }
   if (clerk.signedIn) {
+    const gen = account;
     try {
       const envs = await relay.listEnvironments();
+      if (gen !== account) return publicMachines(); // signed out meanwhile
       for (const e of envs) {
         const m = machines.get(e.environmentId) || { id: e.environmentId, kind: 'connect', status: 'idle' };
         m.label = e.label || m.label || e.environmentId;
@@ -111,12 +134,17 @@ async function refreshMachines() {
       // Online status in the background; one slow machine shouldn't hold the list.
       for (const e of envs) {
         relay.status(e.environmentId).then((s) => {
+          if (gen !== account) return;
           const m = machines.get(e.environmentId);
           if (m) { m.online = s.status === 'online'; m.why = s.reason; pushMachines(); }
         }).catch(() => {});
       }
     } catch (e) {
-      if (/401|not signed in/i.test(e.message)) await clerk.signOut();
+      if (gen === account && /401|not signed in/i.test(e.message)) {
+        account++;
+        relay.reset();
+        await clerk.signOut();
+      }
       throw e;
     }
   }
@@ -125,6 +153,24 @@ async function refreshMachines() {
 }
 
 // ---------- lobotomy:// handler ----------
+
+// Reads an upload, refusing it (null) once it passes `limit` bytes, so a huge
+// file never gets buffered whole in the main process.
+async function readBody(request, limit) {
+  if (Number(request.headers.get('content-length')) > limit) return null;
+  if (!request.body) return Buffer.alloc(0);
+  const reader = request.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) { reader.cancel().catch(() => {}); return null; }
+    chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+  }
+  return Buffer.concat(chunks, size);
+}
 
 async function handle(request) {
   const url = new URL(request.url);
@@ -142,7 +188,13 @@ async function handle(request) {
   const machine = decodeURIComponent(m[1]);
   const headers = {};
   request.headers.forEach((v, k) => { headers[k.toLowerCase()] = v; });
-  const body = ['PUT', 'POST'].includes(request.method) ? Buffer.from(await request.arrayBuffer()) : Buffer.alloc(0);
+  const limit = machine === 'local' ? core.MAX_BODY : REMOTE_MAX_BODY;
+  const body = ['PUT', 'POST'].includes(request.method) ? await readBody(request, limit) : Buffer.alloc(0);
+  if (!body) {
+    return new Response(JSON.stringify({ error: `Too big: the limit is ${Math.round(limit / 1048576)} MB${machine === 'local' ? '' : ' on a remote machine'}.` }), {
+      status: 413, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+    });
+  }
   const req = { method: request.method, path: m[2], query: url.searchParams, headers, body };
   let out;
   try {
@@ -171,15 +223,22 @@ function wireIpc() {
   ipc('account', async () => ({ signedIn: clerk.signedIn, email: store.get('email') || null }));
   ipc('signin:start', ({ email }) => clerk.startSignIn(email));
   ipc('signin:code', () => clerk.sendEmailCode());
-  ipc('signin:finish', async (f) => { await clerk.finishSignIn(f); return refreshMachines(); });
+  ipc('signin:finish', async (f) => { await clerk.finishSignIn(f); relay.reset(); return refreshMachines(); });
   ipc('signout', async () => {
+    account++;
+    relay.reset();
     for (const m of machines.values()) if (m.remote) await m.remote.close();
-    for (const [id, m] of machines) if (m.kind === 'connect') machines.delete(id);
+    const paired = store.get('paired') || {};
+    for (const [id, m] of machines) {
+      if (m.kind !== 'connect') continue;
+      if (paired[id]) m.kind = 'paired'; // still reachable through its pairing
+      else machines.delete(id);
+    }
     const sessions = store.get('sessions') || {};
     for (const [id, s] of Object.entries(sessions)) if (s.auth === 'dpop') delete sessions[id];
     store.set('sessions', sessions);
     await clerk.signOut();
-    relay.access = null;
+    relay.reset();
     pushMachines();
   });
   ipc('machines', () => refreshMachines());
@@ -191,18 +250,25 @@ function wireIpc() {
     const paired = store.get('paired') || {};
     paired[s.environmentId] = s.label;
     store.set('paired', paired);
+    // Already listed by T3 Connect: it now runs on the pairing, so show it as paired (with Forget).
+    const m = machines.get(s.environmentId);
+    if (m && m.kind === 'connect') {
+      m.kind = 'paired';
+      if (m.remote) { await m.remote.close(); m.remote = null; m.status = 'idle'; }
+    }
     return refreshMachines();
   });
   ipc('forget', async ({ id }) => {
     const m = machines.get(id);
-    if (m && m.remote) await m.remote.close();
+    if (m && m.remote) { await m.remote.close(); m.remote = null; m.status = 'idle'; }
     const paired = store.get('paired') || {};
     delete paired[id];
     store.set('paired', paired);
     const sessions = store.get('sessions') || {};
     delete sessions[id];
     store.set('sessions', sessions);
-    if (m && m.kind === 'paired') machines.delete(id);
+    // T3 Connect still lists it: keep it, reached through the relay again.
+    if (m && m.kind === 'paired') { if (m.host && clerk.signedIn) m.kind = 'connect'; else machines.delete(id); }
     pushMachines();
   });
   ipc('disconnect', async ({ id }) => {
@@ -265,6 +331,25 @@ app.whenReady().then(async () => {
   wireIpc();
   if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
   createWindow();
+  // Windows and Linux have no app menu, so no built-in Ctrl+R; reload the
+  // page here. The page's beforeunload guard still asks about unsaved edits.
+  // The user already chose Discard, so let the page's beforeunload guard
+  // through (Electron would otherwise cancel the reload silently).
+  win.webContents.on('will-prevent-unload', (e) => { if (win._allowUnload) e.preventDefault(); });
+  win.webContents.on('did-finish-load', () => { win._allowUnload = false; });
+  if (process.platform !== 'darwin') {
+    win.webContents.on('before-input-event', (e, input) => {
+      if (input.type === 'keyDown' && input.control && !input.alt && !input.meta && input.key.toLowerCase() === 'r') {
+        e.preventDefault();
+        win.webContents.executeJavaScript('typeof isDirty==="function"&&isDirty()').then((dirty) => {
+          if (!dirty || require('electron').dialog.showMessageBoxSync(win, {
+            type: 'warning', buttons: ['Discard', 'Cancel'], defaultId: 1, cancelId: 1,
+            message: 'Discard unsaved changes and reload?',
+          }) === 0) { win._allowUnload = true; win.webContents.reloadIgnoringCache(); }
+        }).catch(() => {});
+      }
+    });
+  }
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 

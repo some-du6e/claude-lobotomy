@@ -21,7 +21,7 @@ node -e "new Function(require('fs').readFileSync('public/app.js','utf8'))"  # sy
 
 The browser version has **no build step and no runtime dependencies**; the desktop app's only dependencies are `electron` and `electron-builder` (dev). There's no test suite. **Don't build installers on swiss** — `.github/workflows/build.yml` syntax-checks, runs a core smoke test, and builds Linux/macOS/Windows installers on push, PR or `workflow_dispatch`. Verify changes by smoke-testing the HTTP API with `curl` against a *throwaway* session you create under `~/.claude/projects/ZZ-test/`, then delete it — never mutate a real session for testing.
 
-**Editing `public/*` (HTML/CSS/JS) needs only a refresh** (Ctrl+R in the desktop app) — both versions read files from disk per request with `Cache-Control: no-store`. **Editing `core/`, `server.js` or `electron/` requires a restart.**
+**Editing `public/*` (HTML/CSS/JS) needs only a refresh** (Ctrl+R in the desktop app, Cmd+R on macOS; it asks before discarding unsaved edits) — both versions read files from disk per request with `Cache-Control: no-store`. **Editing `core/`, `server.js` or `electron/` requires a restart.**
 
 ## Architecture
 
