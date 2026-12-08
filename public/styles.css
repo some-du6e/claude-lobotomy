@@ -671,6 +671,7 @@ body {
 .tp-thread.active { background: var(--accent-soft); }
 .tp-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tp-tag { font-size: 10.5px; color: var(--text-faint); border: 1px solid var(--border); border-radius: 5px; padding: 0 5px; }
+.tp-tag.agy { color: #79dfd9; border-color: rgba(121, 223, 217, 0.35); background: rgba(95, 214, 208, 0.08); }
 .tp-ago { font-size: 11px; color: var(--text-faint); white-space: nowrap; }
 .tp-more {
   background: none; border: none; color: var(--text-faint); cursor: pointer;

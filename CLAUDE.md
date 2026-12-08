@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A **meta-tool for Claude Code**: a local web app to browse `~/.claude/projects` and edit **every file in it** — session transcripts (`<project>/<UUID>.jsonl`), everything in each session's sibling `<UUID>/` folder (`subagents/*.jsonl` + `*.meta.json`, `subagents/workflows/<run>/`, `tool-results/`, `workflows/*.json` + `scripts/*.js`, `custom-title.json`), and project-level files such as `memory/*.md`. It reads and writes Claude Code's own session history.
+A **meta-tool for Claude Code and Antigravity**: a local web app to browse `~/.claude/projects` and Antigravity stores (`~/.t3/userdata/providers/antigravity/*/antigravity-acp`, `~/.gemini/antigravity-cli`, `~/.gemini/antigravity`) and edit **every file in them** — Claude session transcripts (`<project>/<UUID>.jsonl`) and sibling `<UUID>/` folders, plus Antigravity SQLite/protobuf conversations (`conversations/<UUID>.db`) and `brain/<UUID>/` files, and project-level files such as `memory/*.md`.
 
 ## Commands
 
@@ -76,6 +76,15 @@ The `/api/file` routes take and return the file's bytes, not JSON, so a big file
 The sidebar shows a project's real path from the `cwd` field at the top of one of its sessions (`projectCwd`, cached); `prettifyProject()` is only the fallback. `GET /api/jsonl` takes `?start=end` to open the last window of a huge session, which is where a chat's latest messages are.
 
 `prettifyProject()` turns encoded folder names into readable paths (`C--Users-kewld` → `C:/Users/kewld`, `-Users-alice-code` → `/Users/alice/code`). It is **lossy and display-only** — a literal `-` in a real path also renders as `/`. All file operations use the real folder name, never the prettified string.
+
+### Antigravity harness
+
+Antigravity stores each conversation in `<appDataDir>/conversations/<UUID>.db` (SQLite, `steps` table with protobuf-encoded `step_payload` blobs) plus per-conversation artifacts/logs in `<appDataDir>/brain/<UUID>/` and a `conversation_summaries.db` index. `core/lobotomy-core.js` discovers stores under `~/.t3/userdata/providers/antigravity/*/antigravity-acp`, `~/.gemini/antigravity-cli`, `~/.gemini/antigravity` (and `LOBOTOMY_ANTIGRAVITY_ROOT`) and exposes each as a virtual project (`agy~...`):
+
+- `pbDecode`/`pbEncode` round-trip protobuf wire format losslessly so unknown fields (thought signatures, safety checks, metadata) survive edits untouched.
+- `steps` (`14` user_input, `15` planner_response, `132` tool_execution, `101` system/notification) map to and from standard Lobotomy events (`user`, `assistant`, `system` with `text`, `thinking`, `tool_use`, `tool_result` blocks) with `_agy: {idx, stepType, status}`.
+- `<store>/<UUID>/<...path>` maps to `<appDataDir>/brain/<UUID>/<...path>` via `safeJoin` + `contained(..., store.root)`.
+- T3 Code sync handles `driver = 'antigravity'` (`provider-instance:<instanceId>:<convId>:turn:<turn>:assistant:<n>`), and `restartT3Antigravity` finds the idle `agy acp` PID holding `<UUID>.db` open (via `/proc/<pid>/fd` on Linux, `lsof` on macOS) and SIGTERMs it so T3 starts a fresh process that reads the edited DB.
 
 ### T3 Code sync
 

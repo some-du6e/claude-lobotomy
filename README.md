@@ -2,9 +2,9 @@
 
 > Rewrite what Claude Code remembers.
 
-A **desktop app for [Claude Code](https://claude.com/claude-code)** that lets you
-browse `~/.claude/projects` and edit everything in it: every event of every
-session, plus subagent transcripts, tool results, titles and memory notes. It
+A **desktop app for [Claude Code](https://claude.com/claude-code) and Antigravity** that lets you
+browse `~/.claude/projects` and Antigravity stores (`~/.gemini/antigravity-cli`, `~/.gemini/antigravity`, and T3 Code's Antigravity provider) and edit everything in them: every event of every
+session, plus subagent transcripts, tool results, titles, `brain/` artifacts and memory notes. It
 works on this computer, and on any other machine you reach through
 **T3 Connect**.
 

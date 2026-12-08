@@ -38,6 +38,27 @@ jobs:
               ok(await c.dispatch({method:'GET',path:'/api/file/demo/..%2F..%2Fetc/passwd'}),400);
               console.log('core ok');
             })().catch(e=>{console.error(e);process.exit(1)})"
+          mkdir -p "$RUNNER_TEMP/agy/conversations" "$RUNNER_TEMP/agy/brain/c1"
+          printf 'hi\n' > "$RUNNER_TEMP/agy/brain/c1/note.md"
+          LOBOTOMY_ANTIGRAVITY_ROOT="$RUNNER_TEMP/agy" node -e "
+            const {DatabaseSync}=require('node:sqlite');
+            const c=require('./core/lobotomy-core');
+            const db=new DatabaseSync(process.env.LOBOTOMY_ANTIGRAVITY_ROOT+'/conversations/c1.db');
+            db.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, has_subtrajectory numeric NOT NULL DEFAULT 0, metadata blob, error_details blob, permissions blob, task_details blob, render_info blob, step_payload blob, step_format integer NOT NULL DEFAULT 0)');
+            const p0=c.pbEncode([{f:1,w:0,v:14},{f:4,w:0,v:3},{f:19,w:2,v:c.pbEncode([{f:2,w:2,v:Buffer.from('hello')},{f:3,w:2,v:c.pbEncode([{f:1,w:2,v:Buffer.from('hello')}])}])}]);
+            db.prepare('INSERT INTO steps (idx,step_type,status,step_payload) VALUES (0,14,3,?)').run(p0);
+            db.close();
+            (async()=>{
+              const ok=(r,s)=>{if(r.status!==s)throw new Error(r.status+' '+r.body)};
+              const r=await c.dispatch({method:'GET',path:'/api/jsonl/agy~env/c1.jsonl'}); ok(r,200);
+              const d=JSON.parse(r.body);
+              d.events[0].parsed.message.content='edited';
+              ok(await c.dispatch({method:'PUT',path:'/api/jsonl/agy~env/c1.jsonl',body:Buffer.from(JSON.stringify({events:[d.events[0].parsed],expectedMtime:d.mtime}))}),200);
+              const r2=await c.dispatch({method:'GET',path:'/api/jsonl/agy~env/c1.jsonl'}); ok(r2,200);
+              if(JSON.parse(r2.body).events[0].parsed.message.content!=='edited') throw new Error('edit not persisted');
+              ok(await c.dispatch({method:'GET',path:'/api/file/agy~env/c1/note.md'}),200);
+              console.log('agy ok');
+            })().catch(e=>{console.error(e);process.exit(1)})"
 
   build:
     needs: check

@@ -23,7 +23,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { StringDecoder } = require('string_decoder');
 
-const VERSION = 6;
+const VERSION = 7;
 const PROJECTS_ROOT = process.env.LOBOTOMY_PROJECTS_ROOT || path.join(os.homedir(), '.claude', 'projects');
 // V8 caps a single string at ~512 MB, so a bigger body couldn't be decoded anyway.
 const MAX_BODY = 500 * 1024 * 1024;
@@ -54,9 +54,9 @@ function safeJoin(root, ...parts) {
 // touching a file, confirm its real path (or its parent's, for a file that
 // doesn't exist yet) is still inside the real PROJECTS_ROOT. A link swapped in
 // between this check and the read/write (TOCTOU) isn't covered.
-async function contained(file) {
+async function contained(file, rootDir = PROJECTS_ROOT) {
   let root;
-  try { root = await fsp.realpath(PROJECTS_ROOT); } catch { return true; } // nothing there to follow
+  try { root = await fsp.realpath(rootDir); } catch { return true; } // nothing there to follow
   let real;
   try { real = await fsp.realpath(file); } catch (e) {
     if (e.code !== 'ENOENT') return false;
@@ -257,9 +257,16 @@ async function atomicWrite(file, data, mode, expect, noReplace) {
 }
 
 // Resolve /<project>/<...rest> to a file path, or null if it escapes
-// (by name or through a symlink).
+// (by name or through a symlink). For Antigravity stores, <sessionId>/<...path>
+// resolves into <store>/brain/<sessionId>/<...path>.
 async function projectFile(projectName, rest) {
   if (!rest.length) return null;
+  const store = await agyStore(projectName);
+  if (store) {
+    if (rest.length < 2) return null;
+    const file = safeJoin(store.root, 'brain', ...rest);
+    return file && await contained(file, store.root) ? file : null;
+  }
   const file = safeJoin(PROJECTS_ROOT, projectName, ...rest);
   return file && await contained(file) ? file : null;
 }
@@ -267,13 +274,11 @@ async function projectFile(projectName, rest) {
 // --- API handlers ---------------------------------------------------------
 
 async function listProjects() {
-  let entries;
+  const projects = [];
+  let entries = [];
   try {
     entries = await fsp.readdir(PROJECTS_ROOT, { withFileTypes: true });
-  } catch {
-    return json(200, { root: PROJECTS_ROOT, projects: [] });
-  }
-  const projects = [];
+  } catch { /* no Claude projects dir yet */ }
   for (const e of entries) {
     if (!e.isDirectory()) continue;
     const dir = path.join(PROJECTS_ROOT, e.name);
@@ -305,11 +310,37 @@ async function listProjects() {
       lastModified,
     });
   }
+  for (const store of await agyRoots()) {
+    const convDir = path.join(store.root, 'conversations');
+    let files;
+    try { files = await fsp.readdir(convDir); } catch { continue; }
+    let sessions = 0, lastModified = 0;
+    for (const f of files) {
+      if (!f.endsWith('.db')) continue;
+      sessions++;
+      try {
+        const st = await agyStatDb(path.join(convDir, f));
+        if (st.mtimeMs > lastModified) lastModified = st.mtimeMs;
+      } catch { /* ignore */ }
+    }
+    if (!sessions) continue;
+    projects.push({
+      name: store.id,
+      displayPath: store.label,
+      exactPath: true,
+      harness: 'antigravity',
+      sessions,
+      memory: 0,
+      lastModified,
+    });
+  }
   projects.sort((a, b) => b.lastModified - a.lastModified);
   return json(200, { root: PROJECTS_ROOT, projects });
 }
 
 async function listSessions(projectName) {
+  const store = await agyStore(projectName);
+  if (store) return agyListSessions(store);
   const dir = safeJoin(PROJECTS_ROOT, projectName);
   if (!dir || !await contained(dir)) return fail(400, 'Invalid project name');
   let files;
@@ -340,6 +371,8 @@ async function listSessions(projectName) {
 
 // Every file in a project folder (recursive), or under one session's folder.
 async function listFiles(projectName, prefix) {
+  const store = await agyStore(projectName);
+  if (store) return agyListFiles(store, prefix);
   const dir = safeJoin(PROJECTS_ROOT, projectName, ...prefix);
   if (!dir || !await contained(dir)) return fail(400, 'Invalid path');
   try { await fsp.stat(dir); } catch { return fail(404, 'Not found'); }
@@ -398,6 +431,10 @@ async function forEachLine(file, onLine, opts = {}) {
 
 // keepRaw: also return each valid line's original text (the /api/sessions shape).
 async function getJsonl(projectName, rel, query, keepRaw) {
+  const store = await agyStore(projectName);
+  if (store && rel.length === 1 && /\.jsonl$/i.test(rel[0])) {
+    return agyGetJsonl(store, rel[0].replace(/\.jsonl$/i, ''), query, keepRaw);
+  }
   const file = await projectFile(projectName, rel);
   if (!file || !/\.jsonl$/i.test(file)) return fail(400, 'Invalid path');
   const sessionId = rel.join('/').replace(/\.jsonl$/i, '');
@@ -518,6 +555,10 @@ function validateJsonl(text) {
 }
 
 async function saveJsonl(projectName, rel, req) {
+  const store = await agyStore(projectName);
+  if (store && rel.length === 1 && /\.jsonl$/i.test(rel[0])) {
+    return agySaveJsonl(store, rel[0].replace(/\.jsonl$/i, ''), req);
+  }
   const file = await projectFile(projectName, rel);
   if (!file || !/\.jsonl$/i.test(file)) return fail(400, 'Invalid path');
 
@@ -754,13 +795,22 @@ function openT3Db(readOnly) {
   return db;
 }
 
-// sessionId (the JSONL file name) -> T3 thread id, or null.
-function findT3Thread(db, sessionId) {
+// sessionId (the JSONL file name or Antigravity conversation id) ->
+// { threadId, driver, providerInstanceId }, or null.
+function findT3ThreadInfo(db, sessionId) {
   const row = db.prepare(
-    `SELECT thread_id FROM orchestration_v2_projection_provider_threads
+    `SELECT thread_id, driver, provider_instance_id FROM orchestration_v2_projection_provider_threads
      WHERE payload_json LIKE ? AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ?
      LIMIT 1`).get('%' + sessionId + '%', sessionId);
-  return row ? row.thread_id : null;
+  return row ? {
+    threadId: row.thread_id,
+    driver: row.driver || 'claudeAgent',
+    providerInstanceId: row.provider_instance_id || row.driver || 'claudeAgent',
+  } : null;
+}
+function findT3Thread(db, sessionId) {
+  const info = findT3ThreadInfo(db, sessionId);
+  return info ? info.threadId : null;
 }
 
 // Assistant text blocks in JSONL order: Map(nativeId -> text).
@@ -783,6 +833,38 @@ function assistantTexts(objs, counts = new Map()) {
   return out;
 }
 
+// Antigravity assistant text blocks in step order: Map(nativeId -> text).
+// T3 names them `provider-instance:<instanceId>:<convId>:turn:<turn>:assistant:<n>`,
+// where `turn` increments on each user_input step (1-based) and `n` counts
+// text-bearing assistant steps within that turn (0-based).
+function agyAssistantTexts(objs, sessionId, providerInstanceId = 'antigravity', cursor = { turn: 0, n: 0 }) {
+  const out = new Map();
+  for (const o of objs) {
+    if (!o || typeof o !== 'object') continue;
+    const st = o._agy && o._agy.stepType;
+    if (st === 14 || (!o._agy && o.type === 'user' && !isToolResultEvent(o))) {
+      cursor.turn++;
+      cursor.n = 0;
+      continue;
+    }
+    if (o.type !== 'assistant' || !o.message) continue;
+    let content = o.message.content;
+    if (typeof content === 'string') content = [{ type: 'text', text: content }];
+    if (!Array.isArray(content)) continue;
+    const texts = content.filter((b) => b && b.type === 'text' && typeof b.text === 'string' && b.text.length);
+    if (!texts.length) continue;
+    const turn = Math.max(1, cursor.turn);
+    const n = cursor.n++;
+    out.set(`provider-instance:${providerInstanceId}:${sessionId}:turn:${turn}:assistant:${n}`,
+      texts.map((b) => b.text).join('\n'));
+  }
+  return out;
+}
+function isToolResultEvent(o) {
+  const c = o && o.message && o.message.content;
+  return Array.isArray(c) && c.length > 0 && c.every((b) => b && b.type === 'tool_result');
+}
+
 const encItem = (nativeId) => encodeURIComponent(nativeId);
 
 // Typed prompts (not tool results or injected context), as T3 shows them.
@@ -793,20 +875,27 @@ function userPrompts(objs) {
     const c = o.message.content;
     const text = typeof c === 'string' ? c
       : Array.isArray(c) && c.length && c.every((b) => b && b.type === 'text') ? c.map((b) => b.text).join('\n') : null;
-    if (text == null || text.startsWith('<')) continue;
-    out.push(normPrompt(text));
+    if (text == null) continue;
+    const normed = normPrompt(text);
+    if (!normed || normed.startsWith('<')) continue;
+    out.push(normed);
   }
   return out;
 }
-const normPrompt = (t) => String(t).replace(/^\[T3 Code:[^\]]*\]\s*/, '').trim();
+function normPrompt(t) {
+  let s = String(t);
+  const m = /<user_request>\s*([\s\S]*?)\s*<\/user_request>/.exec(s);
+  if (m) s = m[1];
+  return s.replace(/^\[T3 Code:[^\]]*\]\s*/, '').trim();
+}
 
 function t3Status(sessionId) {
   let db;
   try { db = openT3Db(true); } catch (e) { return { available: false, reason: e.message }; }
   if (!db) return { available: false };
   try {
-    const threadId = findT3Thread(db, sessionId);
-    return { available: true, threadId };
+    const info = findT3ThreadInfo(db, sessionId);
+    return info ? { available: true, threadId: info.threadId, driver: info.driver } : { available: true, threadId: null };
   } catch (e) {
     return { available: false, reason: e.message }; // e.g. mid-migration
   } finally { db.close(); }
@@ -816,16 +905,24 @@ function t3Status(sessionId) {
 // (or the saved window of it). Returns {threadId, updated} or {skipped}.
 // `prefixCounts` carries text-block counts from the lines before a window.
 // The thread id comes back even when mirroring fails, so the caller can still
-// restart the idle Claude process.
+// restart the idle harness process.
 function syncToT3(sessionId, objs, before, prefixCounts) {
   let db;
   try { db = openT3Db(false); } catch (e) { return { error: 'Could not open T3 Code database: ' + e.message }; }
   if (!db) return { skipped: 'no T3 Code database here' };
   let threadId = null;
+  let driver = 'claudeAgent';
   try {
-    threadId = findT3Thread(db, sessionId);
-    if (!threadId) return { skipped: 'not a T3 Code thread' };
-    const texts = assistantTexts(objs, new Map(prefixCounts || []));
+    const info = findT3ThreadInfo(db, sessionId);
+    if (!info) return { skipped: 'not a T3 Code thread' };
+    threadId = info.threadId;
+    driver = info.driver;
+    const isAgy = driver === 'antigravity';
+    const msgPrefix = `message:provider:${driver}:native-item:`;
+    const itemPrefix = `turn-item:provider:${driver}:native-item:`;
+    const texts = isAgy
+      ? agyAssistantTexts(objs, sessionId, info.providerInstanceId, prefixCounts ? { ...prefixCounts } : { turn: 0, n: 0 })
+      : assistantTexts(objs, new Map(prefixCounts || []));
     const getMsg = db.prepare(
       `SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id = ? AND thread_id = ?`);
     const setMsg = db.prepare(
@@ -861,19 +958,22 @@ function syncToT3(sessionId, objs, before, prefixCounts) {
       // looks right on reopen, though a full rebuild of T3's projections
       // from its event log would bring them back.
       if (before) {
-        for (const nativeId of assistantTexts(before, new Map(prefixCounts || [])).keys()) {
+        const prevTexts = isAgy
+          ? agyAssistantTexts(before, sessionId, info.providerInstanceId, prefixCounts ? { ...prefixCounts } : { turn: 0, n: 0 })
+          : assistantTexts(before, new Map(prefixCounts || []));
+        for (const nativeId of prevTexts.keys()) {
           if (texts.has(nativeId)) continue;
-          const a = delMsg.run('message:provider:claudeAgent:native-item:' + encItem(nativeId), threadId).changes;
-          const b = delItem.run('turn-item:provider:claudeAgent:native-item:' + encItem(nativeId), threadId).changes;
+          const a = delMsg.run(msgPrefix + encItem(nativeId), threadId).changes;
+          const b = delItem.run(itemPrefix + encItem(nativeId), threadId).changes;
           if (a || b) removed++;
         }
         // Prompts have T3's own ids, so match them by text: each prompt that
         // appears fewer times now than before loses its latest copies.
         const count = (list) => list.reduce((m, t) => m.set(t, (m.get(t) || 0) + 1), new Map());
         const was = count(userPrompts(before));
-        const now = count(userPrompts(objs));
+        const cur = count(userPrompts(objs));
         const gone = new Map();
-        for (const [t, n] of was) if (n > (now.get(t) || 0)) gone.set(t, n - (now.get(t) || 0));
+        for (const [t, n] of was) if (n > (cur.get(t) || 0)) gone.set(t, n - (cur.get(t) || 0));
         if (gone.size) {
           const rows = db.prepare(
             `SELECT message_id, payload_json FROM orchestration_v2_projection_messages
@@ -889,8 +989,8 @@ function syncToT3(sessionId, objs, before, prefixCounts) {
         }
       }
       for (const [nativeId, text] of texts) {
-        const msgId = 'message:provider:claudeAgent:native-item:' + encItem(nativeId);
-        const itemId = 'turn-item:provider:claudeAgent:native-item:' + encItem(nativeId);
+        const msgId = msgPrefix + encItem(nativeId);
+        const itemId = itemPrefix + encItem(nativeId);
         const m = getMsg.get(msgId, threadId);
         if (m) {
           const p = JSON.parse(m.payload_json);
@@ -917,9 +1017,9 @@ function syncToT3(sessionId, objs, before, prefixCounts) {
       try { db.exec('ROLLBACK'); } catch {}
       throw e;
     }
-    return { threadId, updated, removed };
+    return { threadId, driver, updated, removed };
   } catch (e) {
-    return { threadId, error: 'T3 Code sync failed: ' + e.message };
+    return { threadId, driver, error: 'T3 Code sync failed: ' + e.message };
   } finally { db.close(); }
 }
 
@@ -976,6 +1076,10 @@ function restartT3Claude(sessionId, threadId) {
 // Cheap change check for the open file, polled by the page. With
 // ?size=&hash= (from the load) it also says whether the file only grew.
 async function statFile(projectName, rel, query) {
+  const store = await agyStore(projectName);
+  if (store && rel.length === 1 && /\.jsonl$/i.test(rel[0])) {
+    return agyStatSession(store, rel[0].replace(/\.jsonl$/i, ''));
+  }
   const file = await projectFile(projectName, rel);
   if (!file) return fail(400, 'Invalid path');
   let st;
@@ -988,13 +1092,13 @@ async function statFile(projectName, rel, query) {
   return json(200, out);
 }
 
-// T3 Code's own view of the chats: its projects, and each Claude thread's
-// title, mapped to the session file it lives in. The sidebar uses this so
-// Lobotomy lists chats the way T3 does instead of by encoded folder name.
+// T3 Code's own view of the chats: its projects, and each Claude / Antigravity
+// thread's title, mapped to the session file it lives in. The sidebar uses this
+// so Lobotomy lists chats the way T3 does instead of by encoded folder name.
 // Small tables only (threads, provider threads, projects): fast even when
 // the database is tens of GB.
 async function sessionIndex() {
-  const idx = new Map(); // sessionId -> { folder, size, mtime }
+  const idx = new Map(); // sessionId -> { folder }
   let dirs;
   try { dirs = await fsp.readdir(PROJECTS_ROOT, { withFileTypes: true }); } catch { return idx; }
   await Promise.all(dirs.filter((d) => d.isDirectory()).map(async (d) => {
@@ -1005,6 +1109,16 @@ async function sessionIndex() {
   return idx;
 }
 
+async function agySessionIndex() {
+  const idx = new Map(); // convId -> { folder: store.id }
+  for (const store of await agyRoots()) {
+    let names;
+    try { names = await fsp.readdir(path.join(store.root, 'conversations')); } catch { continue; }
+    for (const n of names) if (n.endsWith('.db')) idx.set(n.slice(0, -3), { folder: store.id });
+  }
+  return idx;
+}
+
 async function listT3() {
   let db;
   try { db = openT3Db(true); } catch (e) { return json(200, { available: false, reason: e.message }); }
@@ -1012,25 +1126,26 @@ async function listT3() {
   let rows, projects;
   try {
     rows = db.prepare(
-      `SELECT t.thread_id, t.title, t.project_id, t.updated_at, t.archived_at,
+      `SELECT t.thread_id, t.title, t.project_id, t.updated_at, t.archived_at, pt.driver,
               json_extract(t.payload_json, '$.worktreePath') AS worktree,
               json_extract(t.payload_json, '$.lineage.relationshipToParent') AS rel,
               json_extract(t.payload_json, '$.createdBy') AS created_by,
               json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') AS session_id
        FROM orchestration_v2_projection_threads t
        JOIN orchestration_v2_projection_provider_threads pt ON pt.thread_id = t.thread_id
-       WHERE pt.driver = 'claudeAgent' AND t.deleted_at IS NULL`).all();
+       WHERE pt.driver IN ('claudeAgent', 'antigravity') AND t.deleted_at IS NULL`).all();
     projects = db.prepare(
       `SELECT project_id, title, workspace_root, archived_at FROM projection_projects WHERE deleted_at IS NULL`).all();
   } catch (e) {
     return json(200, { available: false, reason: 'Unrecognized T3 Code database: ' + e.message });
   } finally { db.close(); }
-  const idx = await sessionIndex();
+  const [claudeIdx, agyIdx] = await Promise.all([sessionIndex(), agySessionIndex()]);
   const byProject = new Map(projects.map((p) => [p.project_id, {
     id: p.project_id, title: p.title, root: p.workspace_root, archived: !!p.archived_at, threads: [],
   }]));
   const seen = new Set();
   for (const r of rows) {
+    const idx = r.driver === 'antigravity' ? agyIdx : claudeIdx;
     const where = r.session_id && idx.get(r.session_id);
     if (!where || seen.has(r.session_id)) continue; // no transcript on disk (yet)
     seen.add(r.session_id);
@@ -1043,6 +1158,7 @@ async function listT3() {
       threadId: r.thread_id,
       title: r.title || '(untitled)',
       sessionId: r.session_id,
+      driver: r.driver,
       folder: where.folder,
       cwd: r.worktree || proj.root,
       updatedAt: Date.parse(r.updated_at) || 0,
@@ -1057,6 +1173,695 @@ async function listT3() {
   }
   out.sort((a, b) => b.updatedAt - a.updatedAt);
   return json(200, { available: true, projects: out });
+}
+
+// --- Antigravity harness ----------------------------------------------------
+//
+// Antigravity stores each conversation as a SQLite database at
+//   <appDataDir>/conversations/<uuid>.db
+// with a `steps` table holding protobuf-encoded `step_payload` blobs, plus
+// per-conversation artifacts and logs under `<appDataDir>/brain/<uuid>/` and
+// a `conversation_summaries.db` index.
+//
+// We decode/re-encode protobuf wire format losslessly so unknown fields
+// (thought signatures, safety checks, timestamps, metadata) survive every edit
+// untouched, and expose each store as a virtual project (`agy~...`) so the
+// rest of Lobotomy (Chat, Events, Raw JSONL, live refresh, T3 sync, remote
+// machines) works unchanged.
+
+function pbDecode(buf) {
+  const out = [];
+  let pos = 0;
+  while (pos < buf.length) {
+    let tag = 0n, shift = 0n;
+    while (pos < buf.length) {
+      const b = buf[pos++];
+      tag |= BigInt(b & 0x7f) << shift;
+      if (!(b & 0x80)) break;
+      shift += 7n;
+    }
+    const f = Number(tag >> 3n);
+    const w = Number(tag & 7n);
+    if (w === 0) {
+      let v = 0n, s = 0n;
+      while (pos < buf.length) {
+        const b = buf[pos++];
+        v |= BigInt(b & 0x7f) << s;
+        if (!(b & 0x80)) break;
+        s += 7n;
+      }
+      out.push({ f, w, v });
+    } else if (w === 1) {
+      if (pos + 8 > buf.length) throw new Error('truncated pb fixed64');
+      out.push({ f, w, v: buf.subarray(pos, pos + 8) });
+      pos += 8;
+    } else if (w === 2) {
+      let len = 0, s = 0;
+      while (pos < buf.length) {
+        const b = buf[pos++];
+        len |= (b & 0x7f) << s;
+        if (!(b & 0x80)) break;
+        s += 7;
+      }
+      if (pos + len > buf.length) throw new Error('truncated pb bytes');
+      out.push({ f, w, v: buf.subarray(pos, pos + len) });
+      pos += len;
+    } else if (w === 5) {
+      if (pos + 4 > buf.length) throw new Error('truncated pb fixed32');
+      out.push({ f, w, v: buf.subarray(pos, pos + 4) });
+      pos += 4;
+    } else {
+      throw new Error('unsupported pb wire type ' + w);
+    }
+  }
+  return out;
+}
+
+function pbVarint(n) {
+  let v = typeof n === 'bigint' ? n : BigInt(n);
+  if (v < 0n) v = BigInt.asUintN(64, v);
+  const bytes = [];
+  do {
+    let b = Number(v & 0x7fn);
+    v >>= 7n;
+    if (v > 0n) b |= 0x80;
+    bytes.push(b);
+  } while (v > 0n);
+  return Buffer.from(bytes);
+}
+
+function pbEncode(fields) {
+  const parts = [];
+  for (const x of fields) {
+    parts.push(pbVarint((BigInt(x.f) << 3n) | BigInt(x.w)));
+    if (x.w === 0) parts.push(pbVarint(x.v));
+    else if (x.w === 1 || x.w === 5) parts.push(Buffer.from(x.v));
+    else if (x.w === 2) {
+      const b = Buffer.isBuffer(x.v) ? x.v : Buffer.from(String(x.v), 'utf8');
+      parts.push(pbVarint(b.length), b);
+    }
+  }
+  return Buffer.concat(parts);
+}
+
+const pbGet = (fields, f) => fields.find((x) => x.f === f);
+const pbGetAll = (fields, f) => fields.filter((x) => x.f === f);
+const pbStr = (fields, f) => { const x = pbGet(fields, f); return x && x.w === 2 ? x.v.toString('utf8') : ''; };
+function pbSet(fields, f, w, v) {
+  const next = fields.filter((x) => x.f !== f);
+  if (v != null) next.push({ f, w, v });
+  return next;
+}
+
+function pbTimestampIso(metaBuf) {
+  if (!metaBuf || !metaBuf.length) return null;
+  try {
+    const mf = pbDecode(metaBuf);
+    const ts = pbGet(mf, 1);
+    if (!ts || ts.w !== 2) return null;
+    const tf = pbDecode(ts.v);
+    const sec = Number((pbGet(tf, 1) || { v: 0n }).v);
+    const nanos = Number((pbGet(tf, 2) || { v: 0n }).v);
+    if (!sec) return null;
+    return new Date(sec * 1000 + Math.floor(nanos / 1e6)).toISOString();
+  } catch { return null; }
+}
+
+function pbMakeTimestamp(iso) {
+  const ms = iso ? Date.parse(iso) : Date.now();
+  const valid = Number.isFinite(ms) ? ms : Date.now();
+  const sec = Math.floor(valid / 1000);
+  const nanos = (valid % 1000) * 1e6;
+  return pbEncode([{ f: 1, w: 0, v: sec }, { f: 2, w: 0, v: nanos }]);
+}
+
+function safeJsonObject(str) {
+  if (!str) return {};
+  try {
+    const o = JSON.parse(str);
+    return o && typeof o === 'object' ? o : { _value: o };
+  } catch { return { _raw: str }; }
+}
+
+// Discover all Antigravity app data dirs on this machine (T3 Code ACP, CLI, IDE).
+async function agyRoots() {
+  const out = [];
+  const seen = new Set();
+  const add = async (id, root, label) => {
+    const real = path.resolve(root);
+    if (seen.has(real)) return;
+    try {
+      const st = await fsp.stat(path.join(real, 'conversations'));
+      if (!st.isDirectory()) return;
+    } catch { return; }
+    seen.add(real);
+    out.push({ id, root: real, label });
+  };
+  if (process.env.LOBOTOMY_ANTIGRAVITY_ROOT) {
+    await add('agy~env', process.env.LOBOTOMY_ANTIGRAVITY_ROOT, 'Antigravity');
+  }
+  const t3Base = process.env.T3CODE_HOME || path.join(os.homedir(), '.t3');
+  const t3Agy = path.join(t3Base, 'userdata', 'providers', 'antigravity');
+  try {
+    const dirs = (await fsp.readdir(t3Agy, { withFileTypes: true })).filter((d) => d.isDirectory()).sort((a, b) => a.name.localeCompare(b.name));
+    for (const d of dirs) {
+      const short = d.name.slice(0, 8);
+      const label = dirs.length > 1 ? `Antigravity (T3 · ${short})` : 'Antigravity (T3 Code)';
+      await add(`agy~t3~${short}`, path.join(t3Agy, d.name, 'antigravity-acp'), label);
+    }
+  } catch { /* none */ }
+  const geminiBase = process.env.GEMINI_DIR || path.join(os.homedir(), '.gemini');
+  await add('agy~cli', path.join(geminiBase, 'antigravity-cli'), 'Antigravity CLI');
+  await add('agy~ide', path.join(geminiBase, 'antigravity'), 'Antigravity');
+  return out;
+}
+
+async function agyStore(projectName) {
+  if (!projectName || !projectName.startsWith('agy~')) return null;
+  const roots = await agyRoots();
+  return roots.find((r) => r.id === projectName) || null;
+}
+
+async function agyDbFile(store, sessionId) {
+  const file = safeJoin(store.root, 'conversations', sessionId + '.db');
+  return file && await contained(file, store.root) ? file : null;
+}
+
+async function agyStatDb(dbPath) {
+  const st = await fsp.stat(dbPath);
+  let size = st.size, mtimeMs = st.mtimeMs;
+  try {
+    const wal = await fsp.stat(dbPath + '-wal');
+    size += wal.size;
+    if (wal.mtimeMs > mtimeMs) mtimeMs = wal.mtimeMs;
+  } catch { /* no wal */ }
+  return { size, mtimeMs, mode: st.mode };
+}
+
+function openAgyDb(dbPath, readOnly) {
+  let DatabaseSync;
+  try { ({ DatabaseSync } = require('node:sqlite')); } catch {
+    throw httpError(501, 'Antigravity support requires Node.js with node:sqlite (Node 22.5+).');
+  }
+  const db = new DatabaseSync(dbPath, { readOnly });
+  db.exec('PRAGMA busy_timeout = 5000');
+  return db;
+}
+
+function agyStepToEvent(row) {
+  const payload = row.step_payload ? Buffer.from(row.step_payload) : Buffer.alloc(0);
+  const top = payload.length ? pbDecode(payload) : [];
+  const metaField = pbGet(top, 5);
+  const metaBuf = metaField && metaField.w === 2 ? metaField.v : (row.metadata ? Buffer.from(row.metadata) : null);
+  const timestamp = pbTimestampIso(metaBuf);
+  const base = { uuid: 'agy-step-' + row.idx, _agy: { idx: row.idx, stepType: row.step_type, status: row.status } };
+  if (timestamp) base.timestamp = timestamp;
+
+  if (row.step_type === 14) {
+    const f19 = pbGet(top, 19);
+    const uf = f19 && f19.w === 2 ? pbDecode(f19.v) : [];
+    const items = pbGetAll(uf, 3).map((x) => pbStr(pbDecode(x.v), 1)).filter((s) => s !== '');
+    const fallback = pbStr(uf, 2);
+    const content = items.length > 1 ? items.map((text) => ({ type: 'text', text }))
+      : items.length === 1 ? items[0] : fallback;
+    return { type: 'user', ...base, message: { role: 'user', content } };
+  }
+  if (row.step_type === 15) {
+    const f20 = pbGet(top, 20);
+    const pf = f20 && f20.w === 2 ? pbDecode(f20.v) : [];
+    const thinking = pbStr(pf, 3);
+    const response = pbStr(pf, 1) || pbStr(pf, 8);
+    const msgId = pbStr(pf, 6) || pbStr(pf, 15) || ('agy-' + row.idx);
+    const content = [];
+    if (thinking) content.push({ type: 'thinking', thinking });
+    if (response) content.push({ type: 'text', text: response });
+    for (const tc of pbGetAll(pf, 7)) {
+      const tcf = pbDecode(tc.v);
+      content.push({
+        type: 'tool_use',
+        id: pbStr(tcf, 1),
+        name: pbStr(tcf, 2),
+        input: safeJsonObject(pbStr(tcf, 3)),
+      });
+    }
+    return { type: 'assistant', ...base, message: { id: msgId, role: 'assistant', content } };
+  }
+  if (row.step_type === 132) {
+    let toolId = '', toolName = '';
+    if (metaBuf && metaBuf.length) {
+      try {
+        const tc = pbGet(pbDecode(metaBuf), 4);
+        if (tc && tc.w === 2) {
+          const tcf = pbDecode(tc.v);
+          toolId = pbStr(tcf, 1);
+          toolName = pbStr(tcf, 2);
+        }
+      } catch { /* ignore */ }
+    }
+    let output = '';
+    const f140 = pbGet(top, 140);
+    if (f140 && f140.w === 2) {
+      try {
+        const res = pbGet(pbDecode(f140.v), 2);
+        if (res && res.w === 2) output = pbStr(pbDecode(res.v), 1);
+      } catch { /* ignore */ }
+    }
+    const isError = !!(row.error_details && row.error_details.length) || row.status === 5 || row.status === 6;
+    if (toolName) base._agy.toolName = toolName;
+    return {
+      type: 'user',
+      ...base,
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: toolId, content: output, is_error: isError }],
+      },
+    };
+  }
+  if (row.step_type === 101) {
+    const f114 = pbGet(top, 114);
+    let text = '';
+    if (f114 && f114.w === 2) {
+      const nf = pbDecode(f114.v);
+      text = pbStr(nf, 1);
+      if (!text) {
+        const f2 = pbGet(nf, 2);
+        if (f2 && f2.w === 2) {
+          const f10 = pbGet(pbDecode(f2.v), 10);
+          if (f10 && f10.w === 2) text = pbStr(pbDecode(f10.v), 1);
+        }
+      }
+    }
+    return { type: 'system', subtype: 'antigravity-message', content: text, ...base };
+  }
+  return { type: 'system', subtype: 'antigravity-step-' + row.step_type, content: '', ...base };
+}
+
+function agyApplyEditToStep(ev, existingRow) {
+  if (!existingRow) return agyBuildNewStep(ev);
+  const top = existingRow.step_payload ? pbDecode(Buffer.from(existingRow.step_payload)) : [];
+  let nextTop = top;
+  const st = existingRow.step_type;
+
+  if (st === 14 && ev.message) {
+    const c = ev.message.content;
+    const texts = typeof c === 'string' ? [c]
+      : Array.isArray(c) ? c.filter((b) => b && b.type === 'text').map((b) => String(b.text || '')) : [''];
+    const combined = texts.join('\n');
+    const f19 = pbGet(top, 19);
+    let uf = f19 && f19.w === 2 ? pbDecode(f19.v) : [];
+    uf = uf.filter((x) => x.f !== 2 && x.f !== 3);
+    uf.unshift({ f: 2, w: 2, v: Buffer.from(combined, 'utf8') });
+    for (const t of texts) {
+      uf.push({ f: 3, w: 2, v: pbEncode([{ f: 1, w: 2, v: Buffer.from(t, 'utf8') }]) });
+    }
+    nextTop = pbSet(top, 19, 2, pbEncode(uf));
+  } else if (st === 15 && ev.message) {
+    let c = ev.message.content;
+    if (typeof c === 'string') c = [{ type: 'text', text: c }];
+    if (!Array.isArray(c)) c = [];
+    const thinking = c.filter((b) => b && b.type === 'thinking').map((b) => String(b.thinking || '')).join('\n');
+    const text = c.filter((b) => b && b.type === 'text').map((b) => String(b.text || '')).join('\n');
+    const toolUses = c.filter((b) => b && b.type === 'tool_use');
+    const f20 = pbGet(top, 20);
+    let pf = f20 && f20.w === 2 ? pbDecode(f20.v) : [];
+    const oldCalls = new Map();
+    for (const tc of pbGetAll(pf, 7)) {
+      const tcf = pbDecode(tc.v);
+      oldCalls.set(pbStr(tcf, 1), tcf);
+    }
+    pf = pf.filter((x) => x.f !== 1 && x.f !== 3 && x.f !== 7 && x.f !== 8);
+    if (text) {
+      pf.push({ f: 1, w: 2, v: Buffer.from(text, 'utf8') });
+      pf.push({ f: 8, w: 2, v: Buffer.from(text, 'utf8') });
+    }
+    if (thinking) pf.push({ f: 3, w: 2, v: Buffer.from(thinking, 'utf8') });
+    for (const tu of toolUses) {
+      let tcf = oldCalls.get(tu.id) ? oldCalls.get(tu.id).filter((x) => x.f !== 1 && x.f !== 2 && x.f !== 3) : [];
+      const argsStr = tu.input && typeof tu.input === 'object' && typeof tu.input._raw === 'string' && Object.keys(tu.input).length === 1
+        ? tu.input._raw : JSON.stringify(tu.input ?? {});
+      tcf = [
+        { f: 1, w: 2, v: Buffer.from(String(tu.id || ''), 'utf8') },
+        { f: 2, w: 2, v: Buffer.from(String(tu.name || ''), 'utf8') },
+        { f: 3, w: 2, v: Buffer.from(argsStr, 'utf8') },
+        ...tcf,
+      ];
+      pf.push({ f: 7, w: 2, v: pbEncode(tcf) });
+    }
+    nextTop = pbSet(top, 20, 2, pbEncode(pf));
+  } else if (st === 132 && ev.message) {
+    const c = Array.isArray(ev.message.content) ? ev.message.content : [];
+    const tr = c.find((b) => b && b.type === 'tool_result');
+    if (tr) {
+      const outStr = typeof tr.content === 'string' ? tr.content : extractText(tr.content);
+      const f140 = pbGet(top, 140);
+      let tf = f140 && f140.w === 2 ? pbDecode(f140.v) : [];
+      const f2 = pbGet(tf, 2);
+      let rf = f2 && f2.w === 2 ? pbDecode(f2.v) : [];
+      rf = pbSet(rf, 1, 2, Buffer.from(outStr, 'utf8'));
+      tf = pbSet(tf, 2, 2, pbEncode(rf));
+      nextTop = pbSet(top, 140, 2, pbEncode(tf));
+    }
+  } else if (st === 101 && typeof ev.content === 'string') {
+    const f114 = pbGet(top, 114);
+    let nf = f114 && f114.w === 2 ? pbDecode(f114.v) : [];
+    nf = pbSet(nf, 1, 2, Buffer.from(ev.content, 'utf8'));
+    nextTop = pbSet(top, 114, 2, pbEncode(nf));
+  }
+
+  return { ...existingRow, step_payload: pbEncode(nextTop) };
+}
+
+function agyBuildNewStep(ev) {
+  const meta = pbEncode([{ f: 1, w: 2, v: pbMakeTimestamp(ev.timestamp) }]);
+  if (ev.type === 'assistant') {
+    let c = ev.message ? ev.message.content : '';
+    if (typeof c === 'string') c = [{ type: 'text', text: c }];
+    if (!Array.isArray(c)) c = [];
+    const thinking = c.filter((b) => b && b.type === 'thinking').map((b) => String(b.thinking || '')).join('\n');
+    const text = c.filter((b) => b && b.type === 'text').map((b) => String(b.text || '')).join('\n');
+    const msgId = (ev.message && ev.message.id) || ('agy-' + crypto.randomBytes(8).toString('hex'));
+    const pf = [{ f: 6, w: 2, v: Buffer.from(msgId, 'utf8') }, { f: 15, w: 2, v: Buffer.from(msgId, 'utf8') }];
+    if (text) {
+      pf.push({ f: 1, w: 2, v: Buffer.from(text, 'utf8') });
+      pf.push({ f: 8, w: 2, v: Buffer.from(text, 'utf8') });
+    }
+    if (thinking) pf.push({ f: 3, w: 2, v: Buffer.from(thinking, 'utf8') });
+    const payload = pbEncode([
+      { f: 1, w: 0, v: 15 }, { f: 4, w: 0, v: 3 }, { f: 5, w: 2, v: meta }, { f: 20, w: 2, v: pbEncode(pf) },
+    ]);
+    return { step_type: 15, status: 3, has_subtrajectory: 0, metadata: meta, error_details: null, permissions: null, task_details: null, render_info: null, step_payload: payload, step_format: 0 };
+  }
+  if (ev.type === 'user') {
+    const c = ev.message ? ev.message.content : (ev.content || '');
+    const texts = typeof c === 'string' ? [c] : Array.isArray(c) ? c.filter((b) => b && b.type === 'text').map((b) => String(b.text || '')) : [''];
+    const uf = [{ f: 2, w: 2, v: Buffer.from(texts.join('\n'), 'utf8') }];
+    for (const t of texts) uf.push({ f: 3, w: 2, v: pbEncode([{ f: 1, w: 2, v: Buffer.from(t, 'utf8') }]) });
+    const payload = pbEncode([
+      { f: 1, w: 0, v: 14 }, { f: 4, w: 0, v: 3 }, { f: 5, w: 2, v: meta }, { f: 19, w: 2, v: pbEncode(uf) },
+    ]);
+    return { step_type: 14, status: 3, has_subtrajectory: 0, metadata: meta, error_details: null, permissions: null, task_details: null, render_info: null, step_payload: payload, step_format: 0 };
+  }
+  const text = typeof ev.content === 'string' ? ev.content : JSON.stringify(ev);
+  const payload = pbEncode([
+    { f: 1, w: 0, v: 101 }, { f: 4, w: 0, v: 3 }, { f: 5, w: 2, v: meta },
+    { f: 114, w: 2, v: pbEncode([{ f: 1, w: 2, v: Buffer.from(text, 'utf8') }]) },
+  ]);
+  return { step_type: 101, status: 3, has_subtrajectory: 0, metadata: meta, error_details: null, permissions: null, task_details: null, render_info: null, step_payload: payload, step_format: 0 };
+}
+
+async function agyListSessions(store) {
+  const convDir = path.join(store.root, 'conversations');
+  let files;
+  try { files = await fsp.readdir(convDir); } catch { return fail(404, 'Antigravity store not found'); }
+  const summaries = new Map();
+  const sumPath = path.join(store.root, 'conversation_summaries.db');
+  if (fs.existsSync(sumPath)) {
+    let sdb;
+    try {
+      sdb = openAgyDb(sumPath, true);
+      for (const r of sdb.prepare('SELECT conversation_id, title, preview, step_count, last_modified_time FROM conversation_summaries').all()) {
+        summaries.set(r.conversation_id, r);
+      }
+    } catch { /* optional */ } finally { if (sdb) sdb.close(); }
+  }
+  const sessions = [];
+  for (const f of files) {
+    if (!f.endsWith('.db')) continue;
+    const id = f.slice(0, -3);
+    let st;
+    try { st = await agyStatDb(path.join(convDir, f)); } catch { continue; }
+    const sum = summaries.get(id);
+    let extras = 0;
+    try { extras = (await walk(path.join(store.root, 'brain', id))).length; } catch { /* none */ }
+    sessions.push({
+      id,
+      file: id + '.jsonl',
+      size: st.size,
+      mtime: st.mtimeMs,
+      extras,
+      events: sum ? sum.step_count : 0,
+      title: (sum && sum.title) || null,
+      firstPrompt: (sum && sum.preview) || null,
+      model: 'antigravity',
+      lastTimestamp: (sum && sum.last_modified_time) || null,
+    });
+  }
+  sessions.sort((a, b) => b.mtime - a.mtime);
+  return json(200, { project: store.id, displayPath: store.label, harness: 'antigravity', sessions });
+}
+
+async function agyListFiles(store, prefix) {
+  const files = [];
+  if (!prefix.length) {
+    const convDir = path.join(store.root, 'conversations');
+    let names;
+    try { names = await fsp.readdir(convDir); } catch { return fail(404, 'Not found'); }
+    for (const n of names) {
+      if (!n.endsWith('.db')) continue;
+      try {
+        const st = await agyStatDb(path.join(convDir, n));
+        files.push({ path: n.slice(0, -3) + '.jsonl', size: st.size, mtime: st.mtimeMs });
+      } catch { /* ignore */ }
+    }
+    files.sort((a, b) => a.path.localeCompare(b.path));
+    return json(200, { project: store.id, files });
+  }
+  const sessionId = prefix[0];
+  const dbPath = await agyDbFile(store, sessionId);
+  if (!dbPath) return fail(400, 'Invalid path');
+  if (prefix.length === 1) {
+    try {
+      const st = await agyStatDb(dbPath);
+      files.push({ path: sessionId + '.jsonl', size: st.size, mtime: st.mtimeMs });
+    } catch { /* no db */ }
+  }
+  const brainDir = safeJoin(store.root, 'brain', ...prefix);
+  if (brainDir && await contained(brainDir, store.root)) {
+    try {
+      const walked = await walk(brainDir);
+      for (const f of walked) files.push({ ...f, path: [...prefix, ...f.path].join('/') });
+    } catch { /* no brain dir */ }
+  }
+  files.sort((a, b) => a.path.localeCompare(b.path));
+  return json(200, { project: store.id, files });
+}
+
+async function agyStatSession(store, sessionId) {
+  const dbPath = await agyDbFile(store, sessionId);
+  if (!dbPath) return fail(400, 'Invalid path');
+  let st;
+  try { st = await agyStatDb(dbPath); } catch { return json(200, { exists: false }); }
+  return json(200, { exists: true, mtime: st.mtimeMs, size: st.size });
+}
+
+async function agyGetJsonl(store, sessionId, query, keepRaw) {
+  const dbPath = await agyDbFile(store, sessionId);
+  if (!dbPath) return fail(400, 'Invalid path');
+  try { await fsp.stat(dbPath); } catch { return fail(404, 'Session not found'); }
+  const db = openAgyDb(dbPath, true);
+  let rows;
+  try {
+    rows = db.prepare('SELECT idx, step_type, status, metadata, error_details, step_payload FROM steps ORDER BY idx').all();
+  } finally { db.close(); }
+  const st = await agyStatDb(dbPath);
+  const total = rows.length;
+  const windowed = total > WINDOW_LINES || (query.has('start') && query.get('start') !== 'end');
+  const limit = windowed ? Math.max(1, Math.min(20000, Number(query.get('limit')) || WINDOW_LINES)) : Infinity;
+  let start = Math.max(0, Number(query.get('start')) || 0);
+  if (windowed && query.get('start') === 'end') start = Math.max(0, total - limit);
+  const end = Math.min(total, start + limit);
+  const slice = windowed ? rows.slice(start, end) : rows;
+  const events = slice.map((row, i) => {
+    const parsed = agyStepToEvent(row);
+    const index = (windowed ? start : 0) + i;
+    return keepRaw ? { index, raw: JSON.stringify(parsed), parsed, parseError: null } : { index, parsed };
+  });
+  return json(200, {
+    t3: t3Status(sessionId),
+    harness: 'antigravity',
+    project: store.id,
+    id: sessionId,
+    size: st.size,
+    mtime: st.mtimeMs,
+    hash: null,
+    endsWithNewline: true,
+    total,
+    windowed,
+    start: windowed ? Math.min(start, total) : 0,
+    end: windowed ? end : total,
+    events,
+  });
+}
+
+async function agySaveJsonl(store, sessionId, req) {
+  const dbPath = await agyDbFile(store, sessionId);
+  if (!dbPath) return fail(400, 'Invalid path');
+  let payload;
+  try { payload = JSON.parse(req.body.toString('utf8')); }
+  catch (e) { return fail(400, 'Bad request body: ' + e.message); }
+
+  let objs;
+  if (Array.isArray(payload.events)) {
+    for (let i = 0; i < payload.events.length; i++) {
+      const ev = payload.events[i];
+      if (ev === null || typeof ev !== 'object' || Array.isArray(ev)) return fail(422, `Event ${i} is not a JSON object`);
+    }
+    objs = payload.events;
+  } else if (typeof payload.raw === 'string') {
+    const err = validateJsonl(payload.raw);
+    if (err) return fail(422, err);
+    objs = payload.raw.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+  } else {
+    return fail(400, 'Expected { events: [...] } or { raw: "..." }');
+  }
+  if (payload.range) {
+    const { start, end } = payload.range;
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start) {
+      return fail(400, 'range must be {start, end} integers with 0 <= start <= end');
+    }
+  }
+
+  let current;
+  try { current = await agyStatDb(dbPath); } catch { return fail(404, 'Session not found'); }
+  const bad = checkMtime(current, payload.expectedMtime, payload.force);
+  if (bad) return fail(bad[0], bad[1]);
+
+  const db = openAgyDb(dbPath, false);
+  let beforeEvents = [];
+  let allNewEvents = [];
+  try {
+    const existingRows = db.prepare(
+      'SELECT idx, step_type, status, has_subtrajectory, metadata, error_details, permissions, task_details, render_info, step_payload, step_format FROM steps ORDER BY idx'
+    ).all();
+    beforeEvents = existingRows.map(agyStepToEvent);
+    const byIdx = new Map(existingRows.map((r) => [r.idx, r]));
+    let nextRows;
+    if (payload.range) {
+      const { start, end } = payload.range;
+      if (end > existingRows.length) {
+        throw httpError(409, `The session has only ${existingRows.length} steps, so steps ${start}-${end} can't be replaced. Reload.`);
+      }
+      const mid = objs.map((ev) => agyApplyEditToStep(ev, ev._agy && byIdx.get(ev._agy.idx)));
+      nextRows = [...existingRows.slice(0, start), ...mid, ...existingRows.slice(end)];
+    } else {
+      nextRows = objs.map((ev) => agyApplyEditToStep(ev, ev._agy && byIdx.get(ev._agy.idx)));
+    }
+    const ins = db.prepare(
+      `INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, error_details, permissions, task_details, render_info, step_payload, step_format)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec('DELETE FROM steps');
+      for (let i = 0; i < nextRows.length; i++) {
+        const r = nextRows[i];
+        ins.run(i, r.step_type, r.status, r.has_subtrajectory ?? 0, r.metadata ?? null, r.error_details ?? null,
+          r.permissions ?? null, r.task_details ?? null, r.render_info ?? null, r.step_payload ?? null, r.step_format ?? 0);
+      }
+      db.exec('COMMIT');
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw e;
+    }
+    try { db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch { /* reader holds lock; WAL has the commit */ }
+    allNewEvents = nextRows.map((r, i) => agyStepToEvent({ ...r, idx: i }));
+  } finally { db.close(); }
+
+  // Update conversation_summaries.db step_count best-effort.
+  const sumPath = path.join(store.root, 'conversation_summaries.db');
+  if (fs.existsSync(sumPath)) {
+    let sdb;
+    try {
+      sdb = openAgyDb(sumPath, false);
+      sdb.prepare('UPDATE conversation_summaries SET step_count = ?, last_modified_time = ? WHERE conversation_id = ?')
+        .run(allNewEvents.length, new Date().toISOString().replace('T', ' ').replace('Z', '+00:00'), sessionId);
+    } catch { /* best effort */ } finally { if (sdb) sdb.close(); }
+  }
+
+  const after = await agyStatDb(dbPath);
+  let t3 = null;
+  if (payload.syncT3 !== false) {
+    t3 = syncToT3(sessionId, allNewEvents, beforeEvents, null);
+    if (t3 && t3.threadId) t3.claude = restartT3Antigravity(dbPath, t3.threadId);
+  }
+  return json(200, { ok: true, mtime: after.mtimeMs, size: after.size, hash: null, t3, merged: 0 });
+}
+
+async function agyDeleteSession(store, sessionId, req) {
+  const dbPath = await agyDbFile(store, sessionId);
+  if (!dbPath) return fail(400, 'Invalid path');
+  let current;
+  try { current = await agyStatDb(dbPath); } catch { return fail(404, 'File not found'); }
+  const force = req.headers['x-force'] === '1';
+  const expected = req.headers['x-expected-mtime'] != null ? Number(req.headers['x-expected-mtime']) : null;
+  const bad = checkMtime(current, expected, force);
+  if (bad) return fail(bad[0], bad[1]);
+  await fsp.unlink(dbPath);
+  await fsp.unlink(dbPath + '-wal').catch(() => {});
+  await fsp.unlink(dbPath + '-shm').catch(() => {});
+  const sumPath = path.join(store.root, 'conversation_summaries.db');
+  if (fs.existsSync(sumPath)) {
+    let sdb;
+    try {
+      sdb = openAgyDb(sumPath, false);
+      sdb.prepare('DELETE FROM conversation_summaries WHERE conversation_id = ?').run(sessionId);
+    } catch { /* best effort */ } finally { if (sdb) sdb.close(); }
+  }
+  return json(200, { ok: true });
+}
+
+// Find `agy acp` PIDs holding this conversation's SQLite DB open.
+function agyProcesses(dbPath) {
+  if (process.platform === 'win32') return [];
+  const pids = [];
+  if (process.platform === 'linux') {
+    let entries;
+    try { entries = fs.readdirSync('/proc'); } catch { return []; }
+    for (const name of entries) {
+      if (!/^\d+$/.test(name)) continue;
+      const pid = Number(name);
+      if (pid === process.pid) continue;
+      let cmd;
+      try { cmd = fs.readFileSync(`/proc/${name}/cmdline`, 'utf8'); } catch { continue; }
+      if (!cmd.includes('agy') || !cmd.includes('acp')) continue;
+      let fds;
+      try { fds = fs.readdirSync(`/proc/${name}/fd`); } catch { continue; }
+      for (const fd of fds) {
+        try {
+          if (fs.readlinkSync(`/proc/${name}/fd/${fd}`) === dbPath) { pids.push(pid); break; }
+        } catch { /* closed */ }
+      }
+    }
+    return pids;
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const out = require('child_process').execFileSync('lsof', ['-F', 'pc', '-n', '--', dbPath], { encoding: 'utf8' });
+      let curPid = null;
+      for (const line of out.split('\n')) {
+        if (line.startsWith('p')) curPid = Number(line.slice(1));
+        else if (line.startsWith('c') && curPid && curPid !== process.pid && /agy|antigravity/i.test(line.slice(1))) {
+          pids.push(curPid);
+        }
+      }
+    } catch { /* lsof unavailable or no holders */ }
+  }
+  return pids;
+}
+
+// Returns 'restarted' | 'not running' | 'busy' | 'unsupported'.
+function restartT3Antigravity(dbPath, threadId) {
+  if (process.platform === 'win32') return 'unsupported';
+  let db;
+  try { db = openT3Db(true); } catch { return 'unsupported'; }
+  if (!db) return 'unsupported';
+  try { if (threadBusy(db, threadId)) return 'busy'; }
+  catch { return 'unsupported'; }
+  finally { db.close(); }
+  const pids = agyProcesses(dbPath);
+  if (!pids.length) return 'not running';
+  for (const pid of pids) { try { process.kill(pid, 'SIGTERM'); } catch {} }
+  return 'restarted';
 }
 
 // --- Dispatch ---------------------------------------------------------------
@@ -1079,6 +1884,15 @@ async function dispatch(req) {
   if (seg.length >= 3 && seg[1] === 'files' && m === 'GET') return listFiles(seg[2], seg.slice(3));
   if (seg.length >= 4 && seg[1] === 'stat' && m === 'GET') return statFile(seg[2], seg.slice(3), query);
   if (seg.length >= 4 && seg[1] === 'file') {
+    const store = await agyStore(seg[2]);
+    if (store && seg.length === 4 && /\.jsonl$/i.test(seg[3])) {
+      const sessionId = seg[3].replace(/\.jsonl$/i, '');
+      if (m === 'DELETE') return agyDeleteSession(store, sessionId, req);
+      const dbPath = await agyDbFile(store, sessionId);
+      if (!dbPath) return fail(400, 'Invalid path');
+      if (m === 'GET') return getFile(dbPath);
+      return fail(405, 'Edit Antigravity conversations via /api/jsonl');
+    }
     const file = await projectFile(seg[2], seg.slice(3));
     if (!file) return fail(400, 'Invalid path');
     if (m === 'GET') return getFile(file);
@@ -1176,4 +1990,4 @@ function serveStdio(leftover) {
   drain();
 }
 
-module.exports = { dispatch: safeDispatch, serveStdio, PROJECTS_ROOT, VERSION, MAX_BODY, safeJoin, extractText, syncToT3, assistantTexts };
+module.exports = { dispatch: safeDispatch, serveStdio, PROJECTS_ROOT, VERSION, MAX_BODY, safeJoin, extractText, syncToT3, assistantTexts, agyAssistantTexts, pbDecode, pbEncode, agyRoots };

@@ -162,10 +162,13 @@ function toast(msg, kind = '') {
   setTimeout(() => t.remove(), ms + 400);
 }
 
-// T3 prefixes prompts sent through its tools with a bracketed note; skip it
-// when using the prompt as a name.
+// T3 prefixes prompts sent through its tools with a bracketed note, and wraps
+// Antigravity prompts in <t3_code_instructions>...<user_request>...</user_request>.
 function cleanPrompt(p) {
-  return (p || '').replace(/^\[T3 Code:[^\]]*\]\s*/, '').trim();
+  let s = p || '';
+  const m = /<user_request>\s*([\s\S]*?)\s*<\/user_request>/.exec(s);
+  if (m) s = m[1];
+  return s.replace(/^\[T3 Code:[^\]]*\]\s*/, '').trim();
 }
 
 /* ---------------- T3 Code sidebar ---------------- */
@@ -233,6 +236,7 @@ function renderT3Home() {
     for (const t of threads.slice(0, max)) {
       const item = el('div', 'tp-thread' + (state.currentSession && state.currentSession.id === t.sessionId ? ' active' : ''));
       item.appendChild(el('span', 'tp-name', t.title));
+      if (t.driver === 'antigravity') item.appendChild(el('span', 'tp-tag agy', 'agy'));
       if (t.agent) item.appendChild(el('span', 'tp-tag', 'agent'));
       else if (t.archived) item.appendChild(el('span', 'tp-tag', 'archived'));
       item.appendChild(el('span', 'tp-ago', fmtAgo(t.updatedAt)));
@@ -256,7 +260,7 @@ function renderT3Home() {
 }
 async function openThread(p, t) {
   if (!confirmDiscard()) return;
-  state.currentProject = { name: t.folder, displayPath: p.title, t3: true };
+  state.currentProject = { name: t.folder, displayPath: p.title, t3: true, harness: t.driver === 'antigravity' ? 'antigravity' : 'claude' };
   state.sessions = [];
   const sess = state.currentSession = { id: t.sessionId, title: t.title, threadId: t.threadId };
   renderT3Home();
@@ -302,6 +306,7 @@ function renderProjects() {
     const title = el('div', 'si-title', p.displayPath);
     item.title = p.exactPath ? p.name : 'Folder ' + p.name + ' (path guessed from its name)';
     const meta = el('div', 'si-meta');
+    if (p.harness === 'antigravity') meta.appendChild(el('span', 'tp-tag agy', 'agy'));
     meta.appendChild(el('span', null, `${p.sessions} chat${p.sessions === 1 ? '' : 's'}`));
     if (p.memory) meta.appendChild(el('span', null, `· ${p.memory} memory`));
     meta.appendChild(el('span', null, '· ' + fmtAgo(p.lastModified)));
@@ -342,12 +347,14 @@ async function openProject(p) {
   }
 }
 async function refreshFiles() {
-  const p = state.currentProject, forMachine = state.machine;
+  const p = state.currentProject, s = state.currentSession, forMachine = state.machine;
   if (!p) return;
+  const scoped = (p.t3 || p.harness === 'antigravity') && s;
+  const url = scoped ? A(`/api/files/${enc(p.name)}/${enc(s.id)}`) : A(`/api/files/${enc(p.name)}`);
   try {
-    const files = (await api(A(`/api/files/${enc(p.name)}`))).files;
-    if (p === state.currentProject && forMachine === state.machine) state.files = files;
-  } catch { /* keep old */ }
+    const files = (await api(url)).files;
+    if (p === state.currentProject && forMachine === state.machine && (!scoped || s === state.currentSession)) state.files = files;
+  } catch { if (scoped && p === state.currentProject && s === state.currentSession) state.files = []; }
 }
 // Files that aren't a session transcript or inside a session's folder.
 function projectLevelFiles() {
@@ -447,6 +454,8 @@ async function openSession(s) {
   if (!confirmDiscard()) return;
   state.currentSession = s;
   renderSessions();
+  if (state.currentProject && state.currentProject.harness === 'antigravity') await refreshFiles();
+  if (state.currentSession !== s) return;
   await openDoc([s.id + '.jsonl'], true);
 }
 
@@ -1258,7 +1267,8 @@ function renderT3Chip() {
   const c = $('t3-chip');
   if (!c) return;
   c.hidden = !state.t3;
-  if (state.t3) c.title = 'T3 Code started this chat. Saving also updates the replies T3 shows, and restarts its Claude so it reads your edits.';
+  const who = state.t3 && state.t3.driver === 'antigravity' ? 'Antigravity' : 'Claude';
+  if (state.t3) c.title = `T3 Code started this chat. Saving also updates the replies T3 shows, and restarts its ${who} so it reads your edits.`;
 }
 function t3SaveMessage(t3, merged) {
   const parts = ['Saved.'];
@@ -1267,12 +1277,13 @@ function t3SaveMessage(t3, merged) {
   if (t3.error) return parts.join(' ') + ' T3 Code wasn\'t updated: ' + t3.error;
   if (t3.removed) parts.push(`Removed ${t3.removed} repl${t3.removed === 1 ? 'y' : 'ies'} from T3 Code.`);
   if (t3.updated) parts.push(`Updated ${t3.updated} repl${t3.updated === 1 ? 'y' : 'ies'} in T3 Code; reopen the chat there to see ${t3.updated === 1 ? 'it' : 'them'}.`);
+  const who = t3.driver === 'antigravity' ? 'Antigravity' : 'Claude';
   const c = t3.claude;
-  if (c === 'restarted') parts.push('Asked Claude for this chat to stop, so T3 starts it fresh with your edits on the next message.');
-  else if (c === 'busy') parts.push('Claude is mid-reply in T3, so it still has the old chat loaded. T3 picks up your edits the next time its Claude restarts; to force that now, wait for the reply to finish, then edit and save again.');
-  else if (c === 'not running') parts.push('Claude isn\'t running for this chat, so it reads your edits when it next starts.');
-  else if (c === 'unsupported') parts.push('Couldn\'t restart Claude from here; it picks up your edits the next time it restarts.');
-  else if (c && typeof c === 'object' && c.error) parts.push('Couldn\'t restart Claude (' + c.error + '); it picks up your edits the next time it restarts.');
+  if (c === 'restarted') parts.push(`Asked ${who} for this chat to stop, so T3 starts it fresh with your edits on the next message.`);
+  else if (c === 'busy') parts.push(`${who} is mid-reply in T3, so it still has the old chat loaded. T3 picks up your edits the next time ${who} restarts; to force that now, wait for the reply to finish, then edit and save again.`);
+  else if (c === 'not running') parts.push(`${who} isn't running for this chat, so it reads your edits when it next starts.`);
+  else if (c === 'unsupported') parts.push(`Couldn't restart ${who} from here; it picks up your edits the next time it restarts.`);
+  else if (c && typeof c === 'object' && c.error) parts.push(`Couldn't restart ${who} (${c.error}); it picks up your edits the next time it restarts.`);
   return parts.join(' ');
 }
 
