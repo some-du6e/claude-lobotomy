@@ -1772,15 +1772,41 @@ function init() {
   renderBreadcrumb();
   if (DESKTOP) initDesktop(); else $('machine-bar').hidden = true;
   loadHome();
-  // Remote machines answer through a T3 terminal, so they're asked less often.
+let t3PollBusy = false;
+async function pollT3Home() {
+  if (t3PollBusy || document.hidden || state.view !== 't3') return;
+  const forMachine = state.machine;
+  t3PollBusy = true;
+  try {
+    const data = await api(A('/api/t3'));
+    if (forMachine !== state.machine || state.view !== 't3' || !data.available) return;
+    const prev = state.t3home ? JSON.stringify(state.t3home) : '';
+    const next = JSON.stringify(data.projects);
+    if (prev !== next) {
+      state.t3home = data.projects;
+      renderT3Home();
+    }
+  } catch { /* offline or switching; try again next tick */ } finally { t3PollBusy = false; }
+}
+
+// Remote machines answer through a T3 terminal, so they're asked less often.
   let lastPoll = 0;
+  let lastT3Poll = 0;
   setInterval(() => {
+    const now = Date.now();
     const every = state.machine === 'local' ? POLL_MS : POLL_MS * 3;
-    if (Date.now() - lastPoll < every - 100) return;
-    lastPoll = Date.now();
-    pollOpenFile();
+    if (now - lastPoll >= every - 100) {
+      lastPoll = now;
+      pollOpenFile();
+    }
+    const t3Every = state.machine === 'local' ? 4000 : 10000;
+    if (now - lastT3Poll >= t3Every - 100) {
+      lastT3Poll = now;
+      pollT3Home();
+    }
   }, POLL_MS);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) pollOpenFile(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { pollOpenFile(); pollT3Home(); } });
+  window.addEventListener('focus', () => { pollOpenFile(); pollT3Home(); });
 }
 
 /* ---------------- Desktop: machines + T3 Connect ---------------- */
