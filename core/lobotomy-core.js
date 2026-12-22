@@ -429,6 +429,37 @@ async function forEachLine(file, onLine, opts = {}) {
   return { lines: index, endsWithNewline: lastByte === 10, hash: h ? h.digest('hex') : null };
 }
 
+// Which lines a windowed request gets, from every line's length. `before`
+// fills backwards from that line, otherwise forwards from `start`. Stops at
+// `limit` lines or `maxBytes`, but always gives at least one line.
+function pickWindow(lens, { start, before, limit, maxBytes }) {
+  const n = lens.length;
+  let sum = 0;
+  if (before != null) {
+    const end = Math.min(before, n);
+    let s = end;
+    while (s > 0 && end - s < limit && (s === end || sum + lens[s - 1] <= maxBytes)) sum += lens[--s];
+    return [s, end];
+  }
+  const s = Math.min(start, n);
+  let end = s;
+  while (end < n && end - s < limit && (end === s || sum + lens[end] <= maxBytes)) sum += lens[end++];
+  return [s, end];
+}
+// ?start=N | ?start=end | ?before=N, plus ?limit= (lines) and ?bytes= (a size
+// cap, sent for remote machines, where a whole session is slow to transfer).
+function windowQuery(query) {
+  const fromEnd = query.get('start') === 'end';
+  const before = query.has('before') ? Math.max(0, Number(query.get('before')) || 0) : fromEnd ? Infinity : null;
+  return {
+    asked: query.has('before') || (query.has('start') && !fromEnd),
+    start: Math.max(0, Number(query.get('start')) || 0),
+    before,
+    limit: Math.max(1, Math.min(20000, Number(query.get('limit')) || WINDOW_LINES)),
+    maxBytes: Number(query.get('bytes')) > 0 ? Number(query.get('bytes')) : Infinity,
+  };
+}
+
 // keepRaw: also return each valid line's original text (the /api/sessions shape).
 async function getJsonl(projectName, rel, query, keepRaw) {
   const store = await agyStore(projectName);
@@ -440,15 +471,14 @@ async function getJsonl(projectName, rel, query, keepRaw) {
   const sessionId = rel.join('/').replace(/\.jsonl$/i, '');
   let st;
   try { st = await fsp.stat(file); } catch { return fail(404, 'Session not found'); }
-  const windowed = st.size > WINDOW_THRESHOLD || (query.has('start') && query.get('start') !== 'end');
-  const limit = windowed ? Math.max(1, Math.min(20000, Number(query.get('limit')) || WINDOW_LINES)) : Infinity;
-  let start = Math.max(0, Number(query.get('start')) || 0);
-  // ?start=end: the last window, where a chat's latest messages are.
-  if (windowed && query.get('start') === 'end') {
-    const { lines } = await forEachLine(file, () => {}, { size: st.size });
-    start = Math.max(0, lines - limit);
-  }
-  const end = start + limit;
+  const wq = windowQuery(query);
+  const windowed = wq.asked || st.size > Math.min(WINDOW_THRESHOLD, wq.maxBytes);
+  let start = 0, end = Infinity;
+  if (windowed && (wq.before != null || wq.maxBytes !== Infinity)) {
+    const lens = [];
+    await forEachLine(file, (raw) => { lens.push(raw.length); }, { size: st.size });
+    [start, end] = pickWindow(lens, wq);
+  } else if (windowed) { start = wq.start; end = start + wq.limit; }
   const events = [];
   // One read, bounded to the stat'd size, gives both the events and the hash,
   // so the save baseline matches exactly what the client holds.
@@ -474,11 +504,30 @@ async function getJsonl(projectName, rel, query, keepRaw) {
   });
 }
 
+function repoint(line, gone) {
+  if (!/"(?:p|logicalP)arentUuid"/.test(line)) return line;
+  let o;
+  try { o = JSON.parse(line); } catch { return line; }
+  if (!o || typeof o !== 'object') return line;
+  let changed = false;
+  for (const k of ['parentUuid', 'logicalParentUuid']) {
+    if (!o[k] || !gone.has(o[k])) continue;
+    const seen = new Set();
+    let u = o[k];
+    while (u && gone.has(u) && !seen.has(u)) { seen.add(u); u = gone.get(u); }
+    o[k] = seen.has(u) ? null : u; changed = true;
+  }
+  return changed ? JSON.stringify(o) : line;
+}
+
 // Replace lines [start, end) of `file` with `newLines`, streaming the rest
 // through to a temp file so the whole session never sits in memory. Reads
 // only the first `expect.size` bytes, and commitTmp refuses if the file moved
-// past that. Each 1 MB batch is written before more is read. Returns
-// {mtime, size, hash} of the bytes written.
+// past that. Each 1 MB batch is written before more is read. Lines after the
+// slice whose parent was deleted from it are re-pointed at that line's own
+// parent (the page only does this for lines it has loaded), or Claude Code
+// would drop everything before the gap. Returns {mtime, size, hash} of the
+// bytes written.
 async function spliceFile(file, start, end, newLines, mode, expect, force) {
   const tmp = tmpPath(file);
   const h = crypto.createHash('sha1');
@@ -503,10 +552,16 @@ async function spliceFile(file, start, end, newLines, mode, expect, force) {
       inserted = true;
       for (const l of newLines) { const r = push(l); if (r) await r; }
     };
+    const kept = new Set();
+    for (const l of newLines) { try { kept.add(JSON.parse(l).uuid); } catch { /* skip */ } }
+    const gone = new Map(); // deleted uuid -> its parentUuid
     const { lines } = await forEachLine(file, async (line, i) => {
       if (i === start) await insert();
-      if (i >= start && i < end) return;
-      const r = push(line); if (r) await r;
+      if (i >= start && i < end) {
+        try { const o = JSON.parse(line); if (o.uuid && !kept.has(o.uuid)) gone.set(o.uuid, o.parentUuid ?? null); } catch { /* skip */ }
+        return;
+      }
+      const r = push(i >= end && gone.size ? repoint(line, gone) : line); if (r) await r;
     }, { size: expect.size });
     if (end > lines) throw httpError(409, `The file has only ${lines} lines, so lines ${start}-${end} can't be replaced. Reload.`);
     await insert(); // a zero-width window at the end of the file
@@ -1665,11 +1720,10 @@ async function agyGetJsonl(store, sessionId, query, keepRaw) {
   } finally { db.close(); }
   const st = await agyStatDb(dbPath);
   const total = rows.length;
-  const windowed = total > WINDOW_LINES || (query.has('start') && query.get('start') !== 'end');
-  const limit = windowed ? Math.max(1, Math.min(20000, Number(query.get('limit')) || WINDOW_LINES)) : Infinity;
-  let start = Math.max(0, Number(query.get('start')) || 0);
-  if (windowed && query.get('start') === 'end') start = Math.max(0, total - limit);
-  const end = Math.min(total, start + limit);
+  const wq = windowQuery(query);
+  const lens = rows.map((r) => (r.step_payload ? r.step_payload.length : 0));
+  const windowed = wq.asked || total > WINDOW_LINES || lens.reduce((a, b) => a + b, 0) > wq.maxBytes;
+  const [start, end] = windowed ? pickWindow(lens, wq) : [0, total];
   const slice = windowed ? rows.slice(start, end) : rows;
   const events = slice.map((row, i) => {
     const parsed = agyStepToEvent(row);
@@ -1918,6 +1972,8 @@ async function safeDispatch(req) {
 //                   A <id> <seq>          ack of a response chunk
 //   helper -> app   @@LOB READY <version>
 //                   @@LOB R <id> <seq> <last 0|1> <base64 chunk of gzip JSON response>
+//                   (the response's own body is gzipped before its base64,
+//                   since base64 text barely compresses)
 //
 // A response goes out in CHUNK-byte pieces with at most WINDOW unacked, so a
 // big file never piles up more than a few hundred KB in T3's terminal buffer
@@ -1943,8 +1999,8 @@ function serveStdio(leftover) {
     if (p.acked >= p.chunks.length) pending.delete(id);
   };
   const pack = (res) => zlib.gzipSync(JSON.stringify({
-    status: res.status, headers: res.headers || {}, body: (res.body || Buffer.alloc(0)).toString('base64'),
-  })).toString('base64');
+    status: res.status, headers: res.headers || {}, body: zlib.gzipSync(res.body || Buffer.alloc(0)).toString('base64'),
+  }), { level: 1 }).toString('base64');
   const respond = (id, res) => {
     let packed;
     try {

@@ -40,7 +40,7 @@ A session file is **JSONL**: one JSON object per line, no wrapping array. Each o
 
 ### Big sessions
 
-Real sessions reach 500 MB. Anything over `WINDOW_THRESHOLD` (24 MB) is served in windows of `WINDOW_LINES` (1500) events (`?start=&limit=`), and saving a window sends `range: {start, end}` so `spliceFile` streams the rest of the file through to a temp file and swaps only that slice. Session list metadata comes from `summarizeSessionFile`, which streams the file and caches by (path, size, mtime). Don't go back to `readFile` on whole sessions in list routes.
+Real sessions reach 500 MB. Anything over `WINDOW_THRESHOLD` (24 MB) is served in windows of `WINDOW_LINES` (1500) events (`?start=&limit=`), and saving a window sends `range: {start, end}` so `spliceFile` (which also re-points later lines whose parent the window deleted) streams the rest of the file through to a temp file and swaps only that slice. Windows also stop at `?bytes=`, which the page sends for remote machines (4 MB, since terminal transfers are slow), so page lengths vary: go back with `?before=<line>`, not by subtracting a page size. Session list metadata comes from `summarizeSessionFile`, which streams the file and caches by (path, size, mtime). Don't go back to `readFile` on whole sessions in list routes.
 
 ### Save semantics
 

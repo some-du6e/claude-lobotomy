@@ -99,7 +99,7 @@ node server.js            # http://localhost:4517
   - **Form** (default) — a visual JSON-tree editor. Strings become auto-growing text fields, numbers/booleans/null get typed inputs, nested objects and arrays are collapsible. Rename keys inline, change a value's type, add or remove fields/items. No raw JSON required.
   - **JSON** — the raw event as pretty-printed JSON, with live validation, for surgical edits.
 - 📎 **Edit everything else Claude Code keeps** — each session's subagent transcripts and their `.meta.json`, workflow journals and scripts, saved tool results, custom titles, plus project-level files like `memory/*.md`. JSONL files get the event editor, text and JSON get a text editor, images and PDFs get a preview with replace-by-upload, and you can delete any single file or start a new memory note.
-- 🐘 **Open huge sessions** — files over 24 MB load 1500 events at a time with ‹ › paging, and saving rewrites only the window you edited.
+- 🐘 **Open huge sessions** — files over 24 MB (4 MB on a remote machine) load a page at a time with ‹ › paging, and saving rewrites only the window you edited.
 - 🔀 **Restructure the session** — duplicate, delete, reorder (↑/↓) and add events, filter by type or text, or switch to a **Raw JSONL** view and edit it as one document (the whole file, or for a huge session, the page that's loaded).
 - 💾 **Save** (`Ctrl/Cmd+S`) — writes the file atomically (temp file + rename).
 

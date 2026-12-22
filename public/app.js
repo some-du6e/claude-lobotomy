@@ -129,6 +129,7 @@ function fmtTime(ts) {
   return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 function fmtBytes(n) {
+  if (!Number.isFinite(n)) return '';
   if (n < 1024) return n + ' B';
   if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
   return (n / 1024 / 1024).toFixed(1) + ' MB';
@@ -266,8 +267,6 @@ async function openThread(p, t) {
   renderT3Home();
   await refreshFiles();
   if (state.currentSession !== sess) return; // another chat was opened meanwhile
-  const me = state.files.find((x) => x.path === t.sessionId + '.jsonl');
-  if (me) state.currentSession.size = me.size;
   await openDoc([t.sessionId + '.jsonl'], true);
 }
 
@@ -527,6 +526,13 @@ async function openDoc(rel, fresh) {
   else await loadPlainFile();
 }
 
+// A remote session comes over a slow terminal link, so it loads in windows of
+// about this size. The core also windows any session over 24 MB.
+const REMOTE_WINDOW_BYTES = 4 * 1024 * 1024;
+// Where a reload should start: the same window, or the latest messages.
+const sameWindow = () => (state.win && state.win.windowed ? state.win.start : 'end');
+
+// start: a line number, 'end' (the last window), or {before: line}.
 async function loadJsonlWindow(start, animate, quiet) {
   const doc = state.doc;
   const rev = state.editRev;
@@ -535,7 +541,9 @@ async function loadJsonlWindow(start, animate, quiet) {
   syncViewToggle();
   if (state.editorView === 'structured' && !quiet) $('events').innerHTML = '<div class="loading">Loading events…</div>';
   try {
-    const data = await api(relUrl('/api/jsonl') + (start ? `?start=${start}` : ''));
+    const q = new URLSearchParams(typeof start === 'object' ? { before: start.before } : { start });
+    if (state.machine !== 'local') q.set('bytes', REMOTE_WINDOW_BYTES);
+    const data = await api(relUrl('/api/jsonl') + '?' + q);
     if (doc !== state.doc) return; // another file was opened meanwhile
     if (doc._loaded && rev !== state.editRev) {
       // Edited while this was loading: keep the edits, don't swap the page
@@ -545,6 +553,9 @@ async function loadJsonlWindow(start, animate, quiet) {
     }
     state.sessionMeta = { mtime: data.mtime, size: data.size, hash: data.hash, endsWithNewline: data.endsWithNewline };
     state.stale = null; state.staleAt = null;
+    // The T3 view opens a chat without knowing the transcript's size.
+    const s = state.currentSession;
+    if (s && doc.rel.join('/') === s.id + '.jsonl' && s.size !== data.size) { s.size = data.size; renderFileBar(); }
     state.win = { start: data.start, end: data.end, total: data.total, windowed: data.windowed };
     state.t3 = data.t3 && data.t3.threadId ? data.t3 : null;
     renderT3Chip();
@@ -589,12 +600,10 @@ function renderPager() {
   $('pg-prev').disabled = w.start <= 0;
   $('pg-next').disabled = w.end >= w.total;
 }
-const PAGE_LINES = 1500; // the core's WINDOW_LINES
 function pageBy(dir) {
   const w = state.win;
   if (!w || !w.windowed || state.saving || !confirmDiscard()) return;
-  // Step by the page size: the last window can be shorter than a full page.
-  loadJsonlWindow(Math.max(0, dir < 0 ? w.start - PAGE_LINES : w.end), true);
+  loadJsonlWindow(dir < 0 ? { before: w.start } : w.end, true);
 }
 
 // Non-JSONL files: text/JSON in a textarea, images/PDFs previewed, anything
@@ -1073,6 +1082,19 @@ function removeEvents(list) {
 // event left with no content goes too.
 function deleteBlock(ev, b) {
   const pairId = b.type === 'tool_use' ? b.id : b.type === 'tool_result' ? b.tool_use_id : null;
+  // Half of a pair can sit on another page; deleting only this half would
+  // leave a chat the API rejects.
+  if (pairId && state.win && state.win.windowed) {
+    const has = (type, key) => state.events.some((e) => {
+      const c = e.obj && e.obj.message && e.obj.message.content;
+      return Array.isArray(c) && c.some((x) => x && x.type === type && x[key] === pairId);
+    });
+    const { start, end, total } = state.win;
+    if ((start > 0 && !has('tool_use', 'id')) || (end < total && !has('tool_result', 'tool_use_id'))) {
+      toast('The other half of this tool call is on another page, so it can\'t be deleted from here.', 'err');
+      return;
+    }
+  }
   const emptied = [];
   const strip = (e, pred) => {
     const c = e.obj && e.obj.message && e.obj.message.content;
@@ -1219,7 +1241,7 @@ async function doSave(payload, count) {
       state.events.forEach((e) => (e.dirty = false));
       state._structurallyDirty = false;
       toast(t3SaveMessage(data.t3, data.merged), kind);
-      await loadJsonlWindow(win ? win.start : 0);
+      await loadJsonlWindow(sameWindow());
       refreshFiles().then(renderFileBar);
       return;
     }
@@ -1234,7 +1256,7 @@ async function doSave(payload, count) {
       state._structurallyDirty = false;
     }
     toast(t3SaveMessage(data.t3), kind);
-    if (state.editorView === 'raw' && !editedMeanwhile) await loadJsonlWindow(state.win ? state.win.start : 0);
+    if (state.editorView === 'raw' && !editedMeanwhile) await loadJsonlWindow(sameWindow());
     else if (state.editorView !== 'raw') renderView();
     updateSaveState();
     refreshFiles().then(renderFileBar);
@@ -1255,7 +1277,7 @@ async function reloadSession(silent) {
   if (!state.doc) return;
   if (!silent && isDirty() && !confirm('Discard unsaved changes and reload?')) return;
   state.textDirty = false;
-  if (state.doc.kind === 'jsonl') await loadJsonlWindow(state.win ? state.win.start : 0);
+  if (state.doc.kind === 'jsonl') await loadJsonlWindow(sameWindow());
   else await loadPlainFile();
   if (!silent) toast('Reloaded', 'ok');
 }
@@ -1338,7 +1360,9 @@ async function liveReload() {
     const wasRaw = state.editorView === 'raw';
     const rev = state.editRev;
     if (wasRaw) state.editorView = prefGet('view', 'chat') === 'chat' ? 'chat' : 'structured';
-    await loadJsonlWindow(state.win && state.win.windowed ? state.win.start : 0, false, true);
+    // Reading the latest messages: follow new ones. Otherwise stay put.
+    const w = state.win;
+    await loadJsonlWindow(atBottom && w && w.end >= w.total ? 'end' : sameWindow(), false, true);
     if (wasRaw && rev !== state.editRev) { state.editorView = 'raw'; syncViewToggle(); } // typed in Raw meanwhile: keep it
     else if (wasRaw) switchView('raw');
     for (const e of state.events) if (e.obj && open.has(e.obj.uuid)) e.collapsed = false;

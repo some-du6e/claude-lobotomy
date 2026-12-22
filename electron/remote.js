@@ -61,6 +61,8 @@ class RemoteMachine {
     this.wq = Promise.resolve();
     this.open = null; // the request whose line is unterminated in the terminal
     this.closeGen = 0;
+    this.acks = new Map(); // request id -> highest chunk not yet acked
+    this.ackQueued = false;
   }
 
   async request(req) {
@@ -152,7 +154,8 @@ class RemoteMachine {
   /** Queues one terminal.write. Slices of one request line share an `owner`:
    *  once a slice fails, the rest of that line is dropped, and the next write
    *  from anyone else first ends the partial line with a newline (the helper
-   *  ignores the garbled line and empty lines). */
+   *  ignores the garbled line and empty lines). `data` may be a function,
+   *  called when its turn comes. */
   write(data, owner = {}) {
     const rpc = this.rpc;
     const ids = this.ids;
@@ -163,6 +166,7 @@ class RemoteMachine {
         await rpc.call('terminal.write', { ...ids, data: '\n' });
         this.open = null;
       }
+      if (typeof data === 'function') data = data();
       try {
         await rpc.call('terminal.write', { ...ids, data });
       } catch (e) {
@@ -174,6 +178,21 @@ class RemoteMachine {
     });
     this.wq = p.catch(() => {});
     return p;
+  }
+
+  /** Acks are cumulative, and each write waits a round trip for the one before
+   *  it. So chunks that arrive meanwhile share one ack; one write per chunk
+   *  would hold a transfer to a single chunk per round trip. */
+  ack(id, seq) {
+    this.acks.set(id, Math.max(seq, this.acks.get(id) ?? 0));
+    if (this.ackQueued) return;
+    this.ackQueued = true;
+    this.write(() => {
+      const lines = [...this.acks].map(([i, s]) => `A ${i} ${s}\n`).join('');
+      this.acks.clear();
+      this.ackQueued = false;
+      return lines;
+    }).catch(() => { this.ackQueued = false; });
   }
 
   waitFor(word, ms, hint) {
@@ -217,8 +236,9 @@ class RemoteMachine {
     if (tag !== 'R') return;
     const [, id, seqS, lastS, chunk = ''] = parts;
     const seq = Number(seqS);
-    this.write(`A ${id} ${seq}\n`).catch(() => {});
+    this.ack(id, seq);
     const r = this.reqs.get(id);
+    if (r) r.timer.refresh(); // the limit is on silence, not on the whole transfer
     if (!r || r.chunks[seq] !== undefined) return;
     r.chunks[seq] = chunk;
     r.got++;
@@ -229,7 +249,7 @@ class RemoteMachine {
     this.reqs.delete(id);
     try {
       const res = JSON.parse(zlib.gunzipSync(Buffer.from(r.chunks.join(''), 'base64')).toString('utf8'));
-      r.resolve({ status: res.status, headers: res.headers, body: Buffer.from(res.body, 'base64') });
+      r.resolve({ status: res.status, headers: res.headers, body: zlib.gunzipSync(Buffer.from(res.body, 'base64')) });
     } catch (e) {
       r.reject(new T3Error('Garbled answer from ' + this.label + ': ' + e.message));
     }
@@ -252,6 +272,8 @@ class RemoteMachine {
     }
     this.rpc = null;
     this.open = null;
+    this.acks.clear();
+    this.ackQueued = false;
     this.buf = '';
     if (wasReady) this.onStatus('disconnected');
   }
